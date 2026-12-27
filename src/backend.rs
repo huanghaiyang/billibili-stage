@@ -1,0 +1,400 @@
+//! 应用后端门面：CPUI 原生界面与本地 HTTP/WS 服务共用同一份状态、缓存与 B 站客户端。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, mpsc};
+
+use crate::bili::{BiliClient, BiliError, thumb_url};
+use crate::protocol::{
+    AccountInfo, CommentsResponse, FeedResponse, HistoryItem, PlayInfo, PublicSettings,
+    RelatedResponse, SearchResponse, Settings, SettingsPatch, StateSnapshot, VideoCard,
+    VideoDetail, category_info,
+};
+use crate::store::{ImageCache, Store, is_allowed_host};
+use crate::util::now_ts;
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    Stage(Value),
+    StageConnected,
+    StageDisconnected,
+}
+
+/// WebSocket 客户端 Hub：CPUI 通过它把命令发给 3D 舞台，舞台事件再回传给原生 UI。
+#[derive(Default)]
+pub struct Hub {
+    inner: Mutex<HubInner>,
+}
+
+#[derive(Default)]
+struct HubInner {
+    next_id: u64,
+    clients: HashMap<u64, mpsc::UnboundedSender<String>>,
+}
+
+impl Hub {
+    /// 注册一个 WebSocket 客户端，返回 `(id, 注册后的在线客户端总数)`。
+    /// 调用方可据此只在 0→1 / 1→0 的边界上通知原生界面，避免临时探针或独立网页版
+    /// 的连接/断开把真实舞台的在线状态误置为离线。
+    pub fn register(&self, tx: mpsc::UnboundedSender<String>) -> (u64, usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_id += 1;
+        let id = inner.next_id;
+        inner.clients.insert(id, tx);
+        (id, inner.clients.len())
+    }
+
+    /// 注销客户端，返回注销后仍在线的客户端总数。
+    pub fn unregister(&self, id: u64) -> usize {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.clients.remove(&id);
+            inner.clients.len()
+        } else {
+            0
+        }
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.inner.lock().map(|i| i.clients.len()).unwrap_or(0)
+    }
+
+    /// 向所有舞台连接广播一条 JSON 消息，返回成功入队的连接数。
+    pub fn send(&self, msg: &Value) -> usize {
+        let text = msg.to_string();
+        let inner = self.inner.lock().unwrap();
+        let mut n = 0;
+        for tx in inner.clients.values() {
+            if tx.send(text.clone()).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+pub struct Backend {
+    pub data_dir: PathBuf,
+    port: AtomicU16,
+    pub bili: BiliClient,
+    pub store: Store,
+    pub images: ImageCache,
+    pub hub: Hub,
+    feeds: RwLock<HashMap<String, CachedFeed>>,
+    account_cache: RwLock<(AccountInfo, i64)>,
+    ui_tx: Mutex<Option<mpsc::Sender<UiEvent>>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFeed {
+    feed: FeedResponse,
+    cached_at: i64,
+}
+
+const FEED_TTL_SECS: i64 = 180;
+
+impl Backend {
+    pub fn new(data_dir: PathBuf, port: u16) -> anyhow::Result<Arc<Self>> {
+        std::fs::create_dir_all(&data_dir)?;
+        let store = Store::load(&data_dir);
+        let bili = BiliClient::new()?;
+        let backend = Arc::new(Self {
+            data_dir,
+            port: AtomicU16::new(port),
+            bili,
+            store,
+            images: ImageCache::new(280),
+            hub: Hub::default(),
+            feeds: RwLock::new(HashMap::new()),
+            account_cache: RwLock::new((AccountInfo::default(), 0)),
+            ui_tx: Mutex::new(None),
+        });
+        Ok(backend)
+    }
+
+    pub fn set_ui_sender(&self, tx: mpsc::Sender<UiEvent>) {
+        *self.ui_tx.lock().unwrap() = Some(tx);
+    }
+
+    pub fn notify_ui(&self, event: UiEvent) {
+        if let Some(tx) = self.ui_tx.lock().unwrap().clone() {
+            let _ = tx.try_send(event);
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+
+    pub fn set_port(&self, port: u16) {
+        self.port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port())
+    }
+
+    pub fn data_dir_string(&self) -> String {
+        self.data_dir.to_string_lossy().to_string()
+    }
+
+    /// 启动期初始化：把已保存的 SESSDATA 注入客户端，并后台预热匿名会话与账号状态。
+    pub async fn warmup(self: &Arc<Self>) {
+        let settings = self.store.settings().await;
+        self.bili.set_sessdata(&settings.sessdata).await;
+        let _ = self.bili.account().await;
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = me.refresh_account().await;
+            // 后台预热热门与排行缓存，进入发现页无需等待
+            let _ = me.feed("popular", false).await;
+            let _ = me.feed("all", false).await;
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 业务查询
+    // ------------------------------------------------------------------
+
+    pub async fn feed(self: &Arc<Self>, category: &str, force: bool) -> Result<FeedResponse, BiliError> {
+        let info = category_info(category).unwrap_or_else(|| category_info("popular").unwrap());
+        if !force {
+            let cache = self.feeds.read().await;
+            if let Some(c) = cache.get(info.id) {
+                if now_ts() - c.cached_at < FEED_TTL_SECS || force {
+                    return Ok(c.feed.clone());
+                }
+            }
+        }
+        let fetched = if info.kind == "popular" {
+            self.bili.popular(1, 24).await
+        } else {
+            self.bili.ranking(info.rid, 24).await
+        };
+        match fetched {
+            Ok(items) => {
+                let feed = FeedResponse {
+                    category: info.id.to_string(),
+                    kind: info.kind.to_string(),
+                    label: info.label.to_string(),
+                    blurb: info.blurb.to_string(),
+                    items,
+                    fetched_at: now_ts(),
+                    source: "bilibili".into(),
+                    note: None,
+                };
+                let mut cache = self.feeds.write().await;
+                cache.insert(
+                    info.id.to_string(),
+                    CachedFeed {
+                        feed: feed.clone(),
+                        cached_at: now_ts(),
+                    },
+                );
+                Ok(feed)
+            }
+            Err(err) => {
+                // 网络失败时退回上次缓存（即使已过期）
+                if let Some(c) = self.feeds.read().await.get(info.id).cloned() {
+                    let mut stale = c.feed;
+                    stale.source = "cache".into();
+                    stale.note = Some(format!("网络不可用，展示缓存内容（{}）", err));
+                    return Ok(stale);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn search(&self, keyword: &str, page: u32) -> Result<SearchResponse, BiliError> {
+        self.bili.search(keyword, page).await
+    }
+
+    pub async fn video_detail(&self, bvid: &str) -> Result<VideoDetail, BiliError> {
+        self.bili.view(bvid).await
+    }
+
+    pub async fn related(&self, bvid: &str) -> Result<RelatedResponse, BiliError> {
+        self.bili.related(bvid).await
+    }
+
+    pub async fn comments(&self, aid: u64) -> Result<CommentsResponse, BiliError> {
+        self.bili.comments(aid).await
+    }
+
+    /// 获取播放信息，并把 B 站直链包装成本地代理地址，规避 Referer 校验与跨域限制。
+    pub async fn playinfo(&self, bvid: &str, cid: Option<u64>) -> Result<PlayInfo, BiliError> {
+        let cid = match cid {
+            Some(c) if c != 0 => c,
+            _ => {
+                let detail = self.bili.view(bvid).await?;
+                detail.cid
+            }
+        };
+        let mut info = self.bili.playurl(bvid, cid).await?;
+        let base = self.base_url();
+        info.urls = info
+            .urls
+            .iter()
+            .map(|u| format!("{base}/api/media?u={}", urlencoding::encode(u)))
+            .collect();
+        Ok(info)
+    }
+
+    pub async fn account(&self) -> AccountInfo {
+        let (acc, at) = self.account_cache.read().await.clone();
+        if at != 0 && now_ts() - at < 60 {
+            return acc;
+        }
+        self.refresh_account().await.unwrap_or(acc)
+    }
+
+    pub async fn refresh_account(&self) -> Result<AccountInfo, BiliError> {
+        let acc = self.bili.account().await?;
+        *self.account_cache.write().await = (acc.clone(), now_ts());
+        Ok(acc)
+    }
+
+    pub async fn state_snapshot(&self) -> StateSnapshot {
+        let account = self.account().await;
+        self.store.state_snapshot(account, APP_VERSION).await
+    }
+
+    pub async fn public_settings(&self) -> PublicSettings {
+        PublicSettings::from(&self.store.settings().await)
+    }
+
+    /// 更新设置；如果 SESSDATA 改变，立即同步客户端并刷新账号与账号缓存。
+    pub async fn patch_settings(&self, patch: SettingsPatch) -> Settings {
+        let sess_changed = patch.sessdata.is_some();
+        let settings = self.store.patch_settings(patch).await;
+        if sess_changed {
+            self.bili.set_sessdata(&settings.sessdata).await;
+            let _ = self.refresh_account().await;
+        }
+        settings
+    }
+
+    pub async fn set_favorite(&self, video: VideoCard, favorited: bool) -> bool {
+        let res = self.store.set_favorite(video, favorited).await;
+        res
+    }
+
+    pub async fn record_progress(
+        &self,
+        video: Option<VideoCard>,
+        bvid: &str,
+        progress: f64,
+        duration: f64,
+    ) -> Option<HistoryItem> {
+        self.store.record_progress(video, bvid, progress, duration).await
+    }
+
+    // ------------------------------------------------------------------
+    // 图片缓存（供 CPUI 原生封面与网页 /api/img 共用）
+    // ------------------------------------------------------------------
+
+    pub async fn image_bytes(
+        &self,
+        pic: &str,
+        w: u32,
+        h: u32,
+    ) -> Result<std::sync::Arc<Vec<u8>>, BiliError> {
+        if !is_allowed_host(pic) {
+            return Err(BiliError::Api {
+                code: 400,
+                message: "不支持的图片地址".into(),
+            });
+        }
+        let w = w.clamp(64, 1280);
+        let h = h.clamp(64, 1280);
+        let key = format!("{w}x{h}:{pic}");
+        if let Some(hit) = self.images.get(&key) {
+            return Ok(hit);
+        }
+        let resized = thumb_url(pic, w, h);
+        let resp = match self
+            .bili
+            .upstream_get(&resized, "https://www.bilibili.com/", None)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // 某些图床不支持缩放后缀，退回原图
+                self.bili
+                    .upstream_get(pic, "https://www.bilibili.com/", None)
+                    .await?
+            }
+        };
+        let bytes = resp.bytes().await.map_err(|e| BiliError::Network(e.to_string()))?;
+        let data = std::sync::Arc::new(bytes.to_vec());
+        self.images.put(key, data.clone());
+        Ok(data)
+    }
+}
+
+/// 让舞台连接已建立后，CPUI 能通过 hub 发送初始同步消息。
+pub async fn broadcast_stage(backend: &Backend, msg: Value) -> usize {
+    backend.hub.send(&msg)
+}
+
+/// 组装舞台连接欢迎消息（仅用于测试/调试）。
+pub fn hello_payload() -> Value {
+    json!({"type": "server_hello", "version": APP_VERSION})
+}
+
+/// 长时间没有舞台连接时的提示文案。
+pub fn stage_offline_hint() -> &'static str {
+    "3D 舞台尚未连接，可点击「重连舞台」或在浏览器中打开 3D 网页版"
+}
+
+/// 确保全局 tokio 运行时不会阻塞：给非 async 上下文提供便捷入口。
+pub fn spawn_detached<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    }
+}
+
+/// 轮询等待（仅用于测试/诊断）。
+pub async fn sleep_secs(secs: f64) {
+    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_register_unregister_reports_connection_boundaries() {
+        let hub = Hub::default();
+        let (tx1, _rx1) = mpsc::unbounded_channel::<String>();
+        let (tx2, _rx2) = mpsc::unbounded_channel::<String>();
+        let (id1, n1) = hub.register(tx1);
+        assert_eq!(n1, 1, "首个连接：0→1，应通知 StageConnected");
+        let (id2, n2) = hub.register(tx2);
+        assert_eq!(n2, 2, "第二个连接（探针/独立网页版）不改变在线边界");
+        assert_eq!(hub.unregister(id2), 1, "探针断开后仍有真实舞台在线");
+        assert_eq!(hub.unregister(id1), 0, "最后一个连接断开：1→0，应通知 StageDisconnected");
+        assert_eq!(hub.client_count(), 0);
+    }
+
+    #[test]
+    fn hub_broadcast_reaches_all_clients() {
+        let hub = Hub::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (_id, _) = hub.register(tx);
+        let n = hub.send(&json!({"type": "command", "action": "pause"}));
+        assert_eq!(n, 1);
+        let text = rx.try_recv().unwrap();
+        assert!(text.contains("\"action\":\"pause\""));
+    }
+}

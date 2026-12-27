@@ -1,0 +1,539 @@
+//! 本地 HTTP + WebSocket 服务：REST API、图片/媒体代理、静态资源内嵌与舞台通道。
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED,
+    RANGE,
+};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower_http::cors::CorsLayer;
+
+use crate::backend::{APP_VERSION, Backend, UiEvent};
+use crate::bili::BiliError;
+use crate::protocol::{FavoriteRequest, ProgressRequest, SettingsPatch};
+use crate::store::is_allowed_host;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
+
+pub struct AppError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl AppError {
+    pub fn bad(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+}
+
+impl From<BiliError> for AppError {
+    fn from(e: BiliError) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            message: e.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, AppError>;
+
+fn router(backend: Arc<Backend>) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/feed", get(api_feed))
+        .route("/api/search", get(api_search))
+        .route("/api/video", get(api_video))
+        .route("/api/play", get(api_play))
+        .route("/api/related", get(api_related))
+        .route("/api/comments", get(api_comments))
+        .route("/api/state", get(api_state))
+        .route("/api/settings", get(api_settings).post(api_settings_post))
+        .route("/api/favorites", post(api_favorites))
+        .route("/api/progress", post(api_progress))
+        .route("/api/history", delete(api_history_clear))
+        .route("/api/history/item", delete(api_history_remove))
+        .route("/api/img", get(api_img))
+        .route("/api/media", get(api_media))
+        .route("/ws", get(ws_upgrade))
+        .fallback(get(static_handler))
+        .layer(CorsLayer::permissive())
+        .with_state(backend)
+}
+
+/// 启动本地服务并返回实际监听地址。端口传 0 时由系统分配。
+pub async fn serve(backend: Arc<Backend>, addr: &str) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    backend.set_port(local.port());
+    let app = router(backend);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await;
+    });
+    Ok((local, handle))
+}
+
+// ---------------------------------------------------------------------------
+// REST handlers
+// ---------------------------------------------------------------------------
+
+async fn health(State(b): State<Arc<Backend>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "name": "BiliStage",
+        "version": APP_VERSION,
+        "port": b.port(),
+        "stage_clients": b.hub.client_count(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct FeedQuery {
+    #[serde(default = "default_category")]
+    category: String,
+    #[serde(default)]
+    refresh: bool,
+}
+
+fn default_category() -> String {
+    "popular".into()
+}
+
+async fn api_feed(
+    State(b): State<Arc<Backend>>,
+    Query(q): Query<FeedQuery>,
+) -> ApiResult<crate::protocol::FeedResponse> {
+    Ok(Json(b.feed(&q.category, q.refresh).await?))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    #[serde(default = "one")]
+    page: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+async fn api_search(
+    State(b): State<Arc<Backend>>,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<crate::protocol::SearchResponse> {
+    if q.q.trim().is_empty() {
+        return Err(AppError::bad("搜索关键词不能为空"));
+    }
+    Ok(Json(b.search(&q.q, q.page).await?))
+}
+
+#[derive(Deserialize)]
+struct BvidQuery {
+    bvid: String,
+}
+
+async fn api_video(
+    State(b): State<Arc<Backend>>,
+    Query(q): Query<BvidQuery>,
+) -> ApiResult<crate::protocol::VideoDetail> {
+    if q.bvid.trim().is_empty() {
+        return Err(AppError::bad("缺少 bvid"));
+    }
+    Ok(Json(b.video_detail(q.bvid.trim()).await?))
+}
+
+#[derive(Deserialize)]
+struct PlayQuery {
+    bvid: String,
+    cid: Option<u64>,
+}
+
+async fn api_play(
+    State(b): State<Arc<Backend>>,
+    Query(q): Query<PlayQuery>,
+) -> ApiResult<crate::protocol::PlayInfo> {
+    if q.bvid.trim().is_empty() {
+        return Err(AppError::bad("缺少 bvid"));
+    }
+    Ok(Json(b.playinfo(q.bvid.trim(), q.cid).await?))
+}
+
+#[derive(Deserialize)]
+struct RelatedQuery {
+    bvid: String,
+}
+
+async fn api_related(
+    State(b): State<Arc<Backend>>,
+    Query(q): Query<RelatedQuery>,
+) -> ApiResult<crate::protocol::RelatedResponse> {
+    Ok(Json(b.related(&q.bvid).await?))
+}
+
+#[derive(Deserialize)]
+struct CommentsQuery {
+    aid: Option<u64>,
+    bvid: Option<String>,
+}
+
+async fn api_comments(
+    State(b): State<Arc<Backend>>,
+    Query(q): Query<CommentsQuery>,
+) -> ApiResult<crate::protocol::CommentsResponse> {
+    let aid = match (q.aid, q.bvid) {
+        (Some(a), _) if a != 0 => a,
+        (_, Some(bv)) if !bv.is_empty() => b.video_detail(&bv).await?.video.aid,
+        _ => return Err(AppError::bad("缺少 aid 或 bvid")),
+    };
+    Ok(Json(b.comments(aid).await?))
+}
+
+async fn api_state(State(b): State<Arc<Backend>>) -> Json<crate::protocol::StateSnapshot> {
+    Json(b.state_snapshot().await)
+}
+
+async fn api_settings(State(b): State<Arc<Backend>>) -> Json<crate::protocol::PublicSettings> {
+    Json(b.public_settings().await)
+}
+
+async fn api_settings_post(
+    State(b): State<Arc<Backend>>,
+    Json(patch): Json<SettingsPatch>,
+) -> Json<crate::protocol::StateSnapshot> {
+    let _ = b.patch_settings(patch).await;
+    Json(b.state_snapshot().await)
+}
+
+async fn api_favorites(
+    State(b): State<Arc<Backend>>,
+    Json(req): Json<FavoriteRequest>,
+) -> Json<crate::protocol::StateSnapshot> {
+    if req.video.bvid.trim().is_empty() {
+        return Json(b.state_snapshot().await);
+    }
+    let _ = b.set_favorite(req.video, req.favorited).await;
+    Json(b.state_snapshot().await)
+}
+
+async fn api_progress(
+    State(b): State<Arc<Backend>>,
+    Json(req): Json<ProgressRequest>,
+) -> Json<Value> {
+    let item = b
+        .record_progress(req.video, req.bvid.trim(), req.progress, req.duration)
+        .await;
+    Json(json!({"ok": item.is_some()}))
+}
+
+async fn api_history_clear(State(b): State<Arc<Backend>>) -> Json<crate::protocol::StateSnapshot> {
+    b.store.clear_history().await;
+    Json(b.state_snapshot().await)
+}
+
+async fn api_history_remove(
+    State(b): State<Arc<Backend>>,
+    Query(q): Query<BvidQuery>,
+) -> Json<crate::protocol::StateSnapshot> {
+    b.store.remove_history(q.bvid.trim()).await;
+    Json(b.state_snapshot().await)
+}
+
+#[derive(Deserialize)]
+struct ImgQuery {
+    u: String,
+    #[serde(default = "img_w")]
+    w: u32,
+    #[serde(default = "img_h")]
+    h: u32,
+}
+
+fn img_w() -> u32 {
+    640
+}
+fn img_h() -> u32 {
+    360
+}
+
+async fn api_img(State(b): State<Arc<Backend>>, Query(q): Query<ImgQuery>) -> Response {
+    if !is_allowed_host(&q.u) {
+        return AppError::bad("不支持的图片地址").into_response();
+    }
+    match b.image_bytes(&q.u, q.w, q.h).await {
+        Ok(data) => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "image/jpeg")
+            .header(CACHE_CONTROL, "public, max-age=86400")
+            .body(Body::from(data.as_ref().clone()))
+            .unwrap(),
+        Err(e) => AppError::from(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    u: String,
+}
+
+async fn api_media(
+    State(b): State<Arc<Backend>>,
+    headers: HeaderMap,
+    Query(q): Query<MediaQuery>,
+) -> Response {
+    if !is_allowed_host(&q.u) {
+        return AppError::bad("不支持的媒体地址").into_response();
+    }
+    let range = headers
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let upstream = match b
+        .bili
+        .upstream_get(&q.u, "https://www.bilibili.com/", range.as_deref())
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    let status = if upstream.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut builder = Response::builder().status(status);
+    for (src, dst) in [
+        (CONTENT_TYPE, "content-type"),
+        (CONTENT_LENGTH, "content-length"),
+        (CONTENT_RANGE, "content-range"),
+        (ACCEPT_RANGES, "accept-ranges"),
+        (ETAG, "etag"),
+        (LAST_MODIFIED, "last-modified"),
+    ] {
+        if let Some(v) = upstream.headers().get(&src).and_then(|x| x.to_str().ok()) {
+            builder = builder.header(dst, v.to_string());
+        }
+    }
+    if !upstream.headers().contains_key(ACCEPT_RANGES) {
+        builder = builder.header("accept-ranges", "bytes");
+    }
+    builder = builder.header(CACHE_CONTROL, "no-store");
+    let stream = upstream.bytes_stream().map(|r| {
+        r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+    });
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+
+async fn ws_upgrade(ws: WebSocketUpgrade, State(b): State<Arc<Backend>>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, b))
+}
+
+async fn handle_socket(socket: WebSocket, backend: Arc<Backend>) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (id, client_count) = backend.hub.register(tx.clone());
+
+    // 发送欢迎消息
+    let _ = tx.send(
+        json!({
+            "type": "server_hello",
+            "version": APP_VERSION,
+            "port": backend.port(),
+        })
+        .to_string(),
+    );
+
+    let send_task = tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            if sink.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // 只在 0→1 的边界通知 UI：多开独立网页版或调试探针短暂连接/断开时，
+    // 只要真实舞台仍然在线，就不能把 CPUI 的「舞台在线」状态翻成离线。
+    if client_count == 1 {
+        backend.notify_ui(UiEvent::StageConnected);
+    }
+
+    while let Some(Ok(msg)) = stream.next().await {
+        match msg {
+            Message::Text(text) => {
+                let text_str: &str = text.as_ref();
+                if let Ok(v) = serde_json::from_str::<Value>(text_str) {
+                    backend.notify_ui(UiEvent::Stage(v));
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    let remaining = backend.hub.unregister(id);
+    drop(tx);
+    let _ = send_task.await;
+    if remaining == 0 {
+        backend.notify_ui(UiEvent::StageDisconnected);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 静态资源：开发期优先磁盘 web/dist，发布版优先内嵌
+// ---------------------------------------------------------------------------
+
+fn disk_dist_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("BILISTAGE_WEB_DIST") {
+        let dir = PathBuf::from(p);
+        if dir.join("index.html").is_file() {
+            return Some(dir);
+        }
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web").join("dist");
+    if dir.join("index.html").is_file() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn safe_relative(path: &str) -> Option<String> {
+    let cleaned = path.trim_start_matches('/');
+    if cleaned.contains("..") || cleaned.contains('\\') {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn cache_header(rel: &str) -> &'static str {
+    if rel.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+fn embedded_lookup(rel: &str) -> Option<(&'static str, &'static str, &'static [u8])> {
+    EMBEDDED_ASSETS
+        .iter()
+        .find(|(p, _, _)| *p == rel)
+        .map(|(p, m, b)| (*p, *m, *b))
+}
+
+async fn static_handler(uri: Uri) -> Response {
+    let Some(rel) = safe_relative(uri.path()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let rel = if rel.is_empty() { "index.html".to_string() } else { rel };
+
+    let serve_disk = || -> Option<Response> {
+        let dir = disk_dist_dir()?;
+        // 发布版仅在显式设置 BILISTAGE_WEB_DIST 或 debug 构建时使用磁盘资源
+        if !cfg!(debug_assertions) && std::env::var("BILISTAGE_WEB_DIST").is_err() {
+            return None;
+        }
+        let mut path = dir.join(&rel);
+        if !path.is_file() {
+            path = dir.join("index.html");
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let name = if path.ends_with("index.html") { "index.html" } else { rel.as_str() };
+        let mime = embedded_lookup(name)
+            .map(|(_, m, _)| m)
+            .unwrap_or_else(|| guess_mime(name));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, mime)
+            .header(CACHE_CONTROL, cache_header(name))
+            .body(Body::from(bytes))
+            .ok()
+    };
+
+    if let Some(resp) = serve_disk() {
+        return resp;
+    }
+
+    let (name, mime, bytes) = match embedded_lookup(&rel) {
+        Some((p, m, b)) => (p, m, b),
+        None => match embedded_lookup("index.html") {
+            Some((p, m, b)) => (p, m, b),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    "BiliStage 前端资源尚未构建：请先在 web/ 下执行 npm run build",
+                )
+                    .into_response();
+            }
+        },
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime)
+        .header(CACHE_CONTROL, cache_header(name))
+        .body(Body::from(bytes.to_vec()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn guess_mime(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_paths_reject_traversal() {
+        assert_eq!(safe_relative("/assets/index.js").as_deref(), Some("assets/index.js"));
+        assert!(safe_relative("/../secret").is_none());
+        assert!(safe_relative("/a\\b").is_none());
+        assert_eq!(safe_relative("/").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn cache_rules() {
+        assert_eq!(cache_header("assets/a.js"), "public, max-age=31536000, immutable");
+        assert_eq!(cache_header("index.html"), "no-cache");
+    }
+}
