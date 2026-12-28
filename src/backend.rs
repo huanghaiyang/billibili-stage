@@ -172,31 +172,65 @@ impl Backend {
                 }
             }
         }
-        let fetched = if info.kind == "popular" {
-            self.bili.popular(1, 24).await
-        } else {
-            self.bili.ranking(info.rid, 24).await
+        let fetched = match info.kind {
+            "popular" => self.bili.popular(1, 24).await,
+            // 主分区优先走排行榜；番剧(13)/国创(167)/资讯(202) 等没有排行榜的分区
+            // 先试分区近期热门（newlist_rank），不足一半再退回最新投稿（newlist）
+            "ranking" => match self.bili.ranking(info.rid, 24).await {
+                Ok(items) if !items.is_empty() => Ok(items),
+                other => {
+                    let mut fallback = self.bili.zone_rank(info.rid, 7, 24).await.unwrap_or_default();
+                    if fallback.len() < 12 {
+                        if let Ok(items) = self.bili.zone_newlist(info.rid, 1, 24).await {
+                            if items.len() > fallback.len() {
+                                fallback = items;
+                            }
+                        }
+                    }
+                    for c in &mut fallback {
+                        if c.tname.is_empty() {
+                            c.tname = info.label.to_string();
+                        }
+                        if c.tid == 0 {
+                            c.tid = info.rid;
+                        }
+                    }
+                    if fallback.is_empty() {
+                        match other {
+                            Err(e) => Err(e),
+                            Ok(_) => Ok(fallback),
+                        }
+                    } else {
+                        Ok(fallback)
+                    }
+                }
+            },
+            _ => self.bili.zone_feed(info.rid, info.group_rid, info.label, 24).await,
         };
         match fetched {
             Ok(items) => {
+                let note = items.is_empty().then(|| "该分区暂时没有可展示的视频，换一个分区试试".to_string());
                 let feed = FeedResponse {
                     category: info.id.to_string(),
                     kind: info.kind.to_string(),
                     label: info.label.to_string(),
-                    blurb: info.blurb.to_string(),
+                    blurb: info.blurb.clone(),
                     items,
                     fetched_at: now_ts(),
                     source: "bilibili".into(),
-                    note: None,
+                    note,
                 };
-                let mut cache = self.feeds.write().await;
-                cache.insert(
-                    info.id.to_string(),
-                    CachedFeed {
-                        feed: feed.clone(),
-                        cached_at: now_ts(),
-                    },
-                );
+                // 空结果不缓存：B 站风控/限流可能只是瞬时为空，换分区或稍后重试即可恢复
+                if !feed.items.is_empty() {
+                    let mut cache = self.feeds.write().await;
+                    cache.insert(
+                        info.id.to_string(),
+                        CachedFeed {
+                            feed: feed.clone(),
+                            cached_at: now_ts(),
+                        },
+                    );
+                }
                 Ok(feed)
             }
             Err(err) => {

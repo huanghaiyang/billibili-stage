@@ -82,6 +82,8 @@ pub struct BiliApp {
     pub nav_sel: Route,
     pub category: String,
     pub cat_sel: String,
+    /// 侧栏当前展开二级分区列表的主分区 rid。
+    pub zone_expanded: Option<u32>,
     pub immersive: bool,
 
     // 舞台连接
@@ -179,6 +181,8 @@ impl BiliApp {
             nav_sel: Route::Explore,
             category: "popular".into(),
             cat_sel: "popular".into(),
+            // 默认展开「动画」组，进入客户端就能看到二级分区入口
+            zone_expanded: Some(1),
             immersive: false,
             stage_connected: false,
             stage_ready: false,
@@ -219,9 +223,21 @@ impl BiliApp {
     }
 
     /// 可选启动深链（主要用于 QA / 截图 / 快速直达某个原生页面）：
+    /// `BILISTAGE_START_CATEGORY=<category id>` 直接进入指定主分区或二级分区（如 `sub-24`、`sports`），
     /// `BILISTAGE_START_ROUTE=explore|watch|search|favorites|history|settings`，
     /// 配合 `BILISTAGE_START_QUERY=<关键词>` 可在启动时直接停在搜索结果页。
     fn apply_start_route_env(&mut self) {
+        if let Ok(cat) = std::env::var("BILISTAGE_START_CATEGORY") {
+            if let Some(info) = category_info(cat.trim()) {
+                self.category = info.id.to_string();
+                self.cat_sel = info.id.to_string();
+                if info.group_rid != 0 {
+                    self.zone_expanded = Some(info.group_rid);
+                }
+                self.route = Route::Explore;
+                self.nav_sel = Route::Explore;
+            }
+        }
         let Ok(raw) = std::env::var("BILISTAGE_START_ROUTE") else {
             return;
         };
@@ -645,6 +661,10 @@ impl BiliApp {
         }
         self.category = info.id.to_string();
         self.cat_sel = info.id.to_string();
+        // 自动展开当前分类所在的主分区（主分区本身 / 二级分区的父分区）
+        if info.group_rid != 0 {
+            self.zone_expanded = Some(info.group_rid);
+        }
         self.route = Route::Explore;
         self.nav_sel = Route::Explore;
         self.queue_origin = "feed".into();
@@ -1058,9 +1078,12 @@ impl BiliApp {
                     return;
                 };
                 if let Some(cat) = v["category"].as_str() {
-                    if category_info(cat).is_some() {
-                        self.category = cat.to_string();
-                        self.cat_sel = cat.to_string();
+                    if let Some(info) = category_info(cat) {
+                        self.category = info.id.to_string();
+                        self.cat_sel = info.id.to_string();
+                        if info.group_rid != 0 {
+                            self.zone_expanded = Some(info.group_rid);
+                        }
                     }
                 }
                 if let Some(pos) = self.queue.iter().position(|x| x.bvid == card.bvid) {
@@ -1087,14 +1110,17 @@ impl BiliApp {
             }
             "explore" => {
                 if let Some(cat) = v["category"].as_str() {
-                    if category_info(cat).is_some() {
-                        let changed = self.category != cat;
-                        self.category = cat.to_string();
-                        self.cat_sel = cat.to_string();
+                    if let Some(info) = category_info(cat) {
+                        let id = info.id;
+                        let changed = self.category != id;
+                        self.category = id.to_string();
+                        self.cat_sel = id.to_string();
+                        if info.group_rid != 0 {
+                            self.zone_expanded = Some(info.group_rid);
+                        }
                         if changed {
                             self.queue_origin = "feed".into();
-                            let cat_owned = cat.to_string();
-                            self.load_feed(&cat_owned, false);
+                            self.load_feed(id, false);
                         }
                     }
                 }

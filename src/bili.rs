@@ -208,7 +208,7 @@ impl BiliClient {
         Ok(parse_card_list(data["list"].as_array(), CardSource::Standard))
     }
 
-    /// 排行榜（`ranking/v2`）。
+    /// 排行榜（`ranking/v2`，仅支持主分区）。支持全部主分区中除番剧/国创/资讯等 PGC 分区外的 20 个 rid。
     pub async fn ranking(&self, rid: u32, limit: usize) -> Result<Vec<VideoCard>, BiliError> {
         let data = self
             .get_api(&format!(
@@ -218,6 +218,97 @@ impl BiliClient {
         let mut cards = parse_card_list(data["list"].as_array(), CardSource::Standard);
         cards.truncate(limit);
         Ok(cards)
+    }
+
+    /// 主分区近期投稿（`newlist`）。适用于没有排行榜的主分区（番剧 13 / 国创 167 / 资讯 202）以及旧分区兜底。
+    pub async fn zone_newlist(&self, rid: u32, pn: u32, ps: u32) -> Result<Vec<VideoCard>, BiliError> {
+        let data = self
+            .get_api(&format!(
+                "{API_BASE}/x/web-interface/newlist?rid={rid}&type=0&pn={pn}&ps={ps}"
+            ))
+            .await?;
+        Ok(parse_card_list(data["archives"].as_array(), CardSource::Standard))
+    }
+
+    /// 分区近期热门（`newlist_rank`，主分区与二级分区 tid 均可）。
+    pub async fn zone_rank(&self, tid: u32, days: i64, limit: usize) -> Result<Vec<VideoCard>, BiliError> {
+        let now = now_ts();
+        let to = ymd_compact_utc8(now);
+        let from = ymd_compact_utc8(now - days.max(1) * 86_400);
+        let data = self
+            .get_api(&format!(
+                "{API_BASE}/x/web-interface/newlist_rank?search_type=video&view_type=hot_rank&order=click&cate_id={tid}&page=1&pagesize={limit}&time_from={from}&time_to={to}"
+            ))
+            .await?;
+        let mut cards = parse_card_list(data["result"].as_array(), CardSource::Search);
+        cards.truncate(limit);
+        Ok(cards)
+    }
+
+    /// 二级分区视频流：newlist_rank（近 7 天 → 近 30 天）→ 子分区 newlist → 父主分区投稿/排行按 tname 过滤 → 旧版分区排行。
+    pub async fn zone_feed(
+        &self,
+        tid: u32,
+        parent_rid: u32,
+        label: &str,
+        limit: usize,
+    ) -> Result<Vec<VideoCard>, BiliError> {
+        let mut last_err: Option<BiliError> = None;
+        // 1) 分区近期热门（与 B 站分区页同源）：近 7 天；不足一半时放宽到近 30 天
+        let mut ranked: Vec<VideoCard> = Vec::new();
+        match self.zone_rank(tid, 7, limit).await {
+            Ok(cards) => ranked = cards,
+            Err(e) => last_err = Some(e),
+        }
+        if ranked.len() < limit / 2 {
+            match self.zone_rank(tid, 30, limit).await {
+                Ok(cards) if cards.len() > ranked.len() => ranked = cards,
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if ranked.len() >= limit / 2 {
+            ranked.truncate(limit);
+            stamp_zone(&mut ranked, tid, label);
+            return Ok(ranked);
+        }
+        // 2) 兜底：子分区 newlist + 父主分区热门池（ranking/v2 + newlist）按二级分区名过滤；
+        //    部分新建二级分区（仿妆cos / 短片 / 影视综合 / 国产剧 / 海外剧等）在 newlist_rank 暂无结果。
+        let mut candidates: Vec<VideoCard> = self.zone_newlist(tid, 1, limit as u32).await.unwrap_or_default();
+        if parent_rid != 0 {
+            let mut pool = self.ranking(parent_rid, 100).await.unwrap_or_default();
+            if let Ok(mut latest) = self.zone_newlist(parent_rid, 1, 50).await {
+                pool.append(&mut latest);
+            }
+            let filtered = filter_by_tname(pool, label, limit);
+            if filtered.len() > candidates.len() {
+                candidates = filtered;
+            }
+        }
+        if candidates.len() < ranked.len() {
+            candidates = ranked;
+        }
+        if !candidates.is_empty() {
+            candidates.truncate(limit);
+            stamp_zone(&mut candidates, tid, label);
+            return Ok(candidates);
+        }
+        // 3) 旧版分区排行接口最后兜底
+        if let Ok(data) = self
+            .get_api(&format!("{API_BASE}/x/web-interface/ranking/region?rid={tid}"))
+            .await
+        {
+            let mut cards = parse_region_cards(&data, tid, label);
+            if !cards.is_empty() {
+                cards.truncate(limit);
+                stamp_zone(&mut cards, tid, label);
+                return Ok(cards);
+            }
+        }
+        match last_err {
+            Some(e) => Err(e),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// WBI 签名搜索。
@@ -561,6 +652,137 @@ pub fn wbi_sign(params: &mut Vec<(String, String)>, mixin_key: &str, wts: i64) -
 }
 
 // ---------------------------------------------------------------------------
+// 分区时间与兜底解析
+// ---------------------------------------------------------------------------
+
+/// 把 Unix 时间戳转成北京时间（UTC+8）的 `YYYYMMDD`，用于 `newlist_rank` 的 time_from / time_to。
+pub fn ymd_compact_utc8(ts: i64) -> String {
+    let (y, m, d) = civil_from_days((ts + 8 * 3600).div_euclid(86_400));
+    format!("{y:04}{m:02}{d:02}")
+}
+
+/// 解析北京时间格式的日期时间字符串（如 `2024-07-23 18:00:00`）为 Unix 时间戳。
+pub fn parse_datetime_utc8(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let mut parts = s.split(|c| c == ' ' || c == 'T');
+    let date = parts.next()?;
+    let time = parts.next().unwrap_or("00:00:00");
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut tp = time.split(':');
+    let hh: i64 = tp.next().unwrap_or("0").parse().ok()?;
+    let mm: i64 = tp.next().unwrap_or("0").parse().ok()?;
+    let ss: i64 = tp.next().unwrap_or("0").parse().ok()?;
+    Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss - 8 * 3600)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_pubdate(v: &Value) -> i64 {
+    if let Some(n) = v["pubdate"].as_i64() {
+        if n > 0 {
+            return n;
+        }
+    }
+    if let Some(n) = v["pubdate"].as_u64() {
+        if n > 0 {
+            return n as i64;
+        }
+    }
+    if let Some(s) = v["pubdate"].as_str() {
+        if let Some(ts) = parse_datetime_utc8(s) {
+            return ts;
+        }
+    }
+    let send = json_u64(v, "senddate");
+    if send > 0 { send as i64 } else { 0 }
+}
+
+/// 用分区 tid 与二级分区名补齐卡片元数据（newlist_rank 结果本身不带 tid / tname）。
+fn stamp_zone(cards: &mut [VideoCard], tid: u32, label: &str) {
+    for c in cards {
+        c.tid = tid;
+        c.tname = label.to_string();
+    }
+}
+
+/// B 站部分二级分区改过名：协议层使用 v1 标准名，父分区投稿流里的 tname 可能是新名字。
+fn tname_aliases(label: &str) -> &'static [&'static str] {
+    match label {
+        "手办·模玩" => &["模玩·周边"],
+        "野生技术协会" => &["野生技能协会"],
+        "华语电影" => &["国产电影"],
+        _ => &[],
+    }
+}
+
+pub fn tname_matches(tname: &str, label: &str) -> bool {
+    tname == label || tname_aliases(label).contains(&tname)
+}
+
+/// 从父主分区列表中筛出指定二级分区（按 tname 匹配，兼容改名别名）。
+pub fn filter_by_tname(cards: Vec<VideoCard>, label: &str, limit: usize) -> Vec<VideoCard> {
+    cards
+        .into_iter()
+        .filter(|c| tname_matches(&c.tname, label))
+        .take(limit)
+        .collect()
+}
+
+/// 旧版 `ranking/region` 返回数组；兼容标准结构与搜索结构两种字段。
+fn parse_region_cards(data: &Value, tid: u32, label: &str) -> Vec<VideoCard> {
+    let Some(items) = data.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for v in items {
+        let source = if v.get("stat").is_some() || v.get("owner").is_some() {
+            CardSource::Standard
+        } else {
+            CardSource::Search
+        };
+        let mut c = parse_card(v, source);
+        if c.bvid.is_empty() {
+            continue;
+        }
+        if c.tid == 0 {
+            c.tid = tid;
+        }
+        if c.tname.is_empty() {
+            c.tname = label.to_string();
+        }
+        out.push(c);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // JSON 解析
 // ---------------------------------------------------------------------------
 
@@ -632,7 +854,7 @@ fn parse_card(v: &Value, source: CardSource) -> VideoCard {
     };
     let (author, author_face, mid) = if is_search {
         let author = json_str(v, "author");
-        (author, String::new(), 0)
+        (author, String::new(), json_u64(v, "mid"))
     } else {
         let owner = &v["owner"];
         let mut author = owner["name"].as_str().unwrap_or("").to_string();
@@ -654,7 +876,7 @@ fn parse_card(v: &Value, source: CardSource) -> VideoCard {
             parse_count_text(&json_str(v, "play")),
             parse_count_text(&json_str(v, "video_review")),
             0,
-            0,
+            json_u64(v, "review"),
             parse_count_text(&json_str(v, "favorites")),
             0,
             0,
@@ -689,9 +911,18 @@ fn parse_card(v: &Value, source: CardSource) -> VideoCard {
     } else {
         v["cid"].as_u64().filter(|c| *c != 0)
     };
+    let aid = {
+        let a = json_u64(v, "aid");
+        if a == 0 { json_u64(v, "id") } else { a }
+    };
+    let score = if is_search {
+        json_u64(v, "rank_score") as u32
+    } else {
+        json_u64(v, "score") as u32
+    };
     VideoCard {
         bvid: json_str(v, "bvid"),
-        aid: json_u64(v, "aid"),
+        aid,
         cid,
         title: if title.is_empty() { "（无标题）".into() } else { title },
         desc,
@@ -700,7 +931,7 @@ fn parse_card(v: &Value, source: CardSource) -> VideoCard {
         author_face,
         mid,
         duration,
-        pubdate: v["pubdate"].as_i64().or_else(|| v["pubdate"].as_u64().map(|x| x as i64)).unwrap_or(0),
+        pubdate: parse_pubdate(v),
         tid: json_u64(v, "tid") as u32,
         tname: json_str(v, "tname"),
         view,
@@ -711,7 +942,7 @@ fn parse_card(v: &Value, source: CardSource) -> VideoCard {
         coin,
         share,
         rcmd_reason,
-        score: json_u64(v, "score") as u32,
+        score,
     }
 }
 
@@ -834,6 +1065,70 @@ mod tests {
         assert_eq!(c.danmaku, 12_000);
         assert_eq!(c.rcmd_reason, "编程");
         assert_eq!(c.aid, 555);
+    }
+
+    #[test]
+    fn utc8_date_helpers() {
+        // 2023-11-15 06:13:20（北京时间）
+        assert_eq!(ymd_compact_utc8(1_700_000_000), "20231115");
+        // UTC 跨年瞬间在北京时间已是 2024-01-01
+        assert_eq!(ymd_compact_utc8(1_704_067_199), "20240101");
+        assert_eq!(parse_datetime_utc8("2024-07-23 18:00:00"), Some(1_721_728_800));
+        assert_eq!(parse_datetime_utc8("2024-07-23 00:00:00"), Some(1_721_664_000));
+        assert_eq!(parse_datetime_utc8("坏数据"), None);
+    }
+
+    #[test]
+    fn parses_newlist_rank_card() {
+        // bilibili-API-collect newlist_rank 结果字段：play 为字符串、duration 为秒数、pubdate 为日期字符串
+        let v = json!({
+            "aid": 467239834, "bvid": "BV1zz411c7mF", "cid": 0,
+            "title": "【<em>整活</em>】测试标题",
+            "description": "简介 <b>高亮</b>",
+            "pic": "//i0.hdslb.com/bfs/archive/c.jpg",
+            "author": "某UP", "mid": 8899, "duration": 78,
+            "play": "12.3万", "video_review": 456, "favorites": 789, "review": 12,
+            "tag": "音乐,翻唱", "pubdate": "2024-07-23 18:00:00", "senddate": 1721728800,
+            "rank_score": 1234
+        });
+        let mut c = parse_card(&v, CardSource::Search);
+        assert_eq!(c.bvid, "BV1zz411c7mF");
+        assert_eq!(c.aid, 467239834);
+        assert_eq!(c.cid, None);
+        assert_eq!(c.title, "【整活】测试标题");
+        assert_eq!(c.author, "某UP");
+        assert_eq!(c.mid, 8899);
+        assert_eq!(c.duration, 78);
+        assert_eq!(c.view, 123_000);
+        assert_eq!(c.danmaku, 456);
+        assert_eq!(c.reply, 12);
+        assert_eq!(c.favorite, 789);
+        assert_eq!(c.pubdate, 1_721_728_800);
+        assert_eq!(c.score, 1234);
+        assert_eq!(c.rcmd_reason, "音乐");
+        // 分区信息由 stamp_zone 补齐，便于探索页展示二级分区名
+        stamp_zone(std::slice::from_mut(&mut c), 24, "MAD·AMV");
+        assert_eq!((c.tid, c.tname.as_str()), (24, "MAD·AMV"));
+    }
+
+    #[test]
+    fn filters_parent_cards_by_tname() {
+        let mk = |bvid: &str, tname: &str| {
+            let mut c = parse_card(
+                &json!({ "bvid": bvid, "title": "t", "owner": {"name": "u"}, "stat": {} }),
+                CardSource::Standard,
+            );
+            c.tname = tname.into();
+            c
+        };
+        let list = vec![mk("BV1a", "国产剧"), mk("BV1b", "海外剧"), mk("BV1c", "国产剧")];
+        let got = filter_by_tname(list, "国产剧", 24);
+        assert_eq!(got.iter().map(|c| c.bvid.as_str()).collect::<Vec<_>>(), vec!["BV1a", "BV1c"]);
+        // 改名别名：手办·模玩 ← 模玩·周边；华语电影 ← 国产电影
+        assert!(tname_matches("模玩·周边", "手办·模玩"));
+        assert!(tname_matches("国产电影", "华语电影"));
+        assert!(tname_matches("野生技能协会", "野生技术协会"));
+        assert!(!tname_matches("欧美电影", "华语电影"));
     }
 
     #[test]

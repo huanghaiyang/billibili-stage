@@ -1,9 +1,9 @@
 import { imgUrl } from "../api";
 import { icon } from "../icons";
 import {
-  CATEGORIES,
-  categoryBlurb,
-  categoryLabel,
+  categoryGroupOf,
+  categoryGroups,
+  categoryIconKey,
   escapeHtml,
   formatCount,
   formatDate,
@@ -72,31 +72,6 @@ export interface ShellCallbacks {
 
 const QUICK_SEARCHES = ["Rust 编程", "原神", "美食探店", "科幻短片", "音乐现场", "数码评测"];
 
-function catIcon(id: string): string {
-  switch (id) {
-    case "popular":
-      return "flame";
-    case "all":
-      return "star";
-    case "animation":
-      return "film";
-    case "music":
-      return "music";
-    case "game":
-      return "gamepad";
-    case "knowledge":
-      return "book";
-    case "digital":
-      return "cpu";
-    case "film":
-      return "tv";
-    case "food":
-      return "coffee";
-    default:
-      return "compass";
-  }
-}
-
 interface SearchPanelData {
   keyword: string;
   loading: boolean;
@@ -109,6 +84,9 @@ interface SearchPanelData {
 export class StandaloneShell {
   private sideCatsEl!: HTMLElement;
   private navBtns: HTMLElement[] = [];
+  private expandedGroups = new Set<string>();
+  private activePage: ShellPage = "explore";
+  private activeCategory = "popular";
   private titleEl!: HTMLElement;
   private subtitleEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
@@ -168,7 +146,7 @@ export class StandaloneShell {
           <div class="sh-label">探索</div>
           <button class="sh-nav" data-nav="explore">${icon("compass", 17)}<span>发现 3D</span><em class="badge pink">星轨</em></button>
           <button class="sh-nav" data-nav="watch">${icon("tv", 17)}<span>3D 放映厅</span><em class="badge" id="sh-watch-badge" hidden></em></button>
-          <div class="sh-label">内容分区</div>
+          <div class="sh-label">内容分区 · 全部分区</div>
           <div id="sh-cats"></div>
           <div class="sh-label">我的内容库</div>
           <button class="sh-nav" data-nav="favorites">${icon("heart", 17)}<span>我的收藏</span><em class="badge" id="sh-fav-count">0</em></button>
@@ -224,14 +202,10 @@ export class StandaloneShell {
       </footer>
     `;
 
-    // 侧栏分区
+    // 侧栏分区（先注入当前分区树；/api/categories 返回后会再次调用 setCategories 重建）
     this.sideCatsEl = this.root.querySelector("#sh-cats") as HTMLElement;
-    this.sideCatsEl.innerHTML = CATEGORIES.map(
-      (c) =>
-        `<button class="sh-nav sh-cat" data-cat="${c.id}">${icon(catIcon(c.id), 17)}<span>${escapeHtml(c.label)}</span></button>`,
-    ).join("");
+    this.renderCategories();
 
-    this.navBtns = Array.from(this.root.querySelectorAll<HTMLElement>(".sh-nav"));
     this.titleEl = this.root.querySelector("#sh-title") as HTMLElement;
     this.subtitleEl = this.root.querySelector("#sh-subtitle") as HTMLElement;
     this.searchInput = this.root.querySelector("#sh-search-input") as HTMLInputElement;
@@ -253,12 +227,33 @@ export class StandaloneShell {
     this.spFill = this.root.querySelector("#sp-fill") as HTMLElement;
     this.spTrack = this.root.querySelector("#sp-track") as HTMLElement;
 
-    // 导航 / 分区
+    // 导航 / 分区 / 主分区展开
     this.root.addEventListener("click", (ev) => {
-      const el = (ev.target as HTMLElement).closest<HTMLElement>("[data-nav],[data-cat]");
+      const target = ev.target as HTMLElement;
+      const toggle = target.closest<HTMLElement>("[data-group-toggle]");
+      if (toggle) {
+        const gid = toggle.dataset.groupToggle || "";
+        if (gid) this.toggleGroup(gid);
+        return;
+      }
+      const el = target.closest<HTMLElement>("[data-nav],[data-cat]");
       if (!el) return;
       if (el.dataset.cat) {
-        this.cb.onCategory(el.dataset.cat);
+        const id = el.dataset.cat;
+        const groupId = el.dataset.group;
+        if (groupId) {
+          // 主分区标题：已选中且已展开时点击 = 收起；否则展开
+          if (this.activePage === "explore" && this.activeCategory === id && this.expandedGroups.has(groupId)) {
+            this.expandedGroups.delete(groupId);
+            this.syncSidebar();
+            return;
+          }
+          this.expandedGroups.add(groupId);
+        } else if (el.dataset.parent) {
+          this.expandedGroups.add(el.dataset.parent);
+        }
+        this.cb.onCategory(id);
+        this.syncSidebar();
       } else if (el.dataset.nav) {
         this.cb.onNav(el.dataset.nav as ShellPage);
       }
@@ -313,6 +308,69 @@ export class StandaloneShell {
     });
   }
 
+  /** /api/categories 拉取完成后重建侧栏分区树（21 主分区 + 128 二级分区）。 */
+  setCategories() {
+    this.renderCategories();
+  }
+
+  private renderCategories() {
+    if (!this.sideCatsEl) return;
+    const groups = categoryGroups();
+    this.sideCatsEl.innerHTML = groups
+      .map((g) => {
+        const ic = icon(categoryIconKey(g.id), 17);
+        if (!g.subs || g.subs.length === 0) {
+          return `<button class="sh-nav sh-cat" data-cat="${g.id}">${ic}<span>${escapeHtml(g.label)}</span></button>`;
+        }
+        const subs = g.subs
+          .map(
+            (s) =>
+              `<button class="sh-nav sh-sub" data-cat="${s.id}" data-parent="${g.id}"><i class="sh-sub-dot"></i><span>${escapeHtml(s.label)}</span></button>`,
+          )
+          .join("");
+        return `
+          <div class="sh-zone" data-zone="${g.id}">
+            <div class="sh-zone-row">
+              <button class="sh-nav sh-cat sh-zone-head" data-cat="${g.id}" data-group="${g.id}">${ic}<span>${escapeHtml(g.label)}</span><em class="sh-zone-count">${g.subs.length}</em></button>
+              <button class="sh-zone-toggle" data-group-toggle="${g.id}" aria-label="展开或收起${escapeHtml(g.label)}子分区" title="展开 / 收起子分区">${icon("chevronDown", 14)}</button>
+            </div>
+            <div class="sh-subs" data-subs="${g.id}" hidden>${subs}</div>
+          </div>`;
+      })
+      .join("");
+    const currentGroup = categoryGroupOf(this.activeCategory);
+    if (currentGroup && currentGroup.subs.length > 0) this.expandedGroups.add(currentGroup.id);
+    this.navBtns = Array.from(this.root.querySelectorAll<HTMLElement>(".sh-nav"));
+    this.syncSidebar();
+  }
+
+  private toggleGroup(gid: string) {
+    if (this.expandedGroups.has(gid)) this.expandedGroups.delete(gid);
+    else this.expandedGroups.add(gid);
+    this.syncSidebar();
+  }
+
+  /** 同步侧栏高亮与各主分区二级列表的展开状态（不重建 DOM，保持滚动位置）。 */
+  private syncSidebar() {
+    for (const g of categoryGroups()) {
+      if (!g.subs || g.subs.length === 0) continue;
+      const open = this.expandedGroups.has(g.id);
+      const zone = this.sideCatsEl.querySelector<HTMLElement>(`.sh-zone[data-zone="${g.id}"]`);
+      zone?.classList.toggle("open", open);
+      const subs = this.sideCatsEl.querySelector<HTMLElement>(`.sh-subs[data-subs="${g.id}"]`);
+      if (subs) subs.hidden = !open;
+      const toggle = this.sideCatsEl.querySelector<HTMLElement>(`[data-group-toggle="${g.id}"]`);
+      if (toggle) toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    for (const btn of this.navBtns) {
+      if (btn.dataset.nav) {
+        btn.classList.toggle("active", btn.dataset.nav === this.activePage);
+      } else if (btn.dataset.cat) {
+        btn.classList.toggle("active", this.activePage === "explore" && btn.dataset.cat === this.activeCategory);
+      }
+    }
+  }
+
   private right<T extends HTMLElement>(sel: string): T | null {
     return this.root.querySelector(sel) as T | null;
   }
@@ -330,13 +388,13 @@ export class StandaloneShell {
     document.documentElement.classList.toggle("immersive-shell", state.immersive);
     this.titleEl.textContent = state.title;
     this.subtitleEl.textContent = state.subtitle;
-    for (const btn of this.navBtns) {
-      if (btn.dataset.nav) {
-        btn.classList.toggle("active", btn.dataset.nav === state.page);
-      } else if (btn.dataset.cat) {
-        btn.classList.toggle("active", state.page === "explore" && btn.dataset.cat === state.category);
-      }
+    this.activePage = state.page;
+    this.activeCategory = state.category;
+    if (state.page === "explore") {
+      const group = categoryGroupOf(state.category);
+      if (group && group.subs.length > 0) this.expandedGroups.add(group.id);
     }
+    this.syncSidebar();
     this.favCountEl.textContent = String(state.favoritesCount);
     this.hisCountEl.textContent = String(state.historyCount);
     if (state.player.video) {
@@ -672,7 +730,7 @@ export class StandaloneShell {
 
         <section class="set-card">
           <div class="set-card-head"><h3>关于 BiliStage</h3></div>
-          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.0.0")} · BiliStage 哔哩星幕</b></div>
+          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.1.0")} · BiliStage 哔哩星幕</b></div>
           <div class="about-row"><span>技术栈</span><b>Rust 2024 · CPUI 0.4.3（原生壳）· Vite 8 · Three.js r188 · WebView2</b></div>
           <div class="about-row"><span>独立网页版</span><b>由同一个 Rust 本地服务托管，浏览器里同样可以体验完整的 3D 星轨画廊与曲面放映厅。</b></div>
           <div class="about-row"><span>数据目录</span><b class="mono">${escapeHtml(dataDir || "—")}</b></div>

@@ -35,6 +35,7 @@ export class ExploreOverlay {
   private catId = "popular";
   private loading = true;
   private error = "";
+  private empty = "";
   private infoEl!: HTMLElement;
   private titleEl!: HTMLElement;
   private metaEl!: HTMLElement;
@@ -44,6 +45,7 @@ export class ExploreOverlay {
   private dotsEl!: HTMLElement;
   private loadingEl!: HTMLElement;
   private errorEl!: HTMLElement;
+  private errorTitleEl!: HTMLElement;
   private errorMsgEl!: HTMLElement;
   private topCatEl!: HTMLElement;
   private hintEl!: HTMLElement;
@@ -67,7 +69,7 @@ export class ExploreOverlay {
       </div>
       <div class="ex-error center-card error-card" id="ex-error" hidden>
         <div class="err-badge">!</div>
-        <div class="center-text"><b>星轨画廊加载失败</b><span id="ex-error-msg">网络异常</span></div>
+        <div class="center-text"><b id="ex-error-title">星轨画廊加载失败</b><span id="ex-error-msg">网络异常</span></div>
         <div class="center-actions">
           <button class="btn btn-primary btn-sm" data-act="retry">${icon("refresh", 15)} 重新加载</button>
         </div>
@@ -101,6 +103,7 @@ export class ExploreOverlay {
     this.dotsEl = this.q("#ex-dots");
     this.loadingEl = this.q("#ex-loading");
     this.errorEl = this.q("#ex-error");
+    this.errorTitleEl = this.q("#ex-error-title");
     this.errorMsgEl = this.q("#ex-error-msg");
     this.topCatEl = this.q("#ex-cat");
     this.hintEl = this.q("#ex-hint");
@@ -144,14 +147,29 @@ export class ExploreOverlay {
 
   setLoading(loading: boolean) {
     this.loading = loading;
-    if (loading) this.error = "";
+    if (loading) {
+      this.error = "";
+      this.empty = "";
+    }
     this.syncState();
   }
 
   setError(error: string) {
     this.error = error || "未知错误";
+    this.empty = "";
     this.loading = false;
+    this.errorTitleEl.textContent = "星轨画廊加载失败";
     this.errorMsgEl.textContent = truncate(this.error, 90);
+    this.syncState();
+  }
+
+  /** 分区接口正常返回但没有任何视频时的空态（区别于网络错误）。 */
+  setEmpty(message: string) {
+    this.empty = message || "该分区暂时没有可展示的视频";
+    this.error = "";
+    this.loading = false;
+    this.errorTitleEl.textContent = "这个分区暂时没有视频";
+    this.errorMsgEl.textContent = truncate(this.empty, 90);
     this.syncState();
   }
 
@@ -160,6 +178,7 @@ export class ExploreOverlay {
     this.selected = selected;
     this.loading = false;
     this.error = "";
+    this.empty = "";
     this.totalEl.textContent = String(items.length).padStart(2, "0");
     this.dotsEl.innerHTML = items
       .map(
@@ -203,9 +222,11 @@ export class ExploreOverlay {
   }
 
   private syncState() {
-    const ready = !this.loading && !this.error && this.items.length > 0;
+    const ready = !this.loading && !this.error && !this.empty && this.items.length > 0;
+    const showCard = !this.loading && (!!this.error || !!this.empty);
     this.loadingEl.hidden = !this.loading;
-    this.errorEl.hidden = !this.error;
+    this.errorEl.hidden = !showCard;
+    this.errorEl.classList.toggle("empty-card", !!this.empty && !this.error);
     this.infoEl.classList.toggle("hidden", !ready);
     this.dotsEl.classList.toggle("hidden", !ready);
     this.root.classList.toggle("ready", ready);

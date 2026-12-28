@@ -1,4 +1,5 @@
 import type {
+  CategoryGroup,
   CommentsResponse,
   FeedResponse,
   PlayInfo,
@@ -61,6 +62,7 @@ export function imgUrl(pic: string, w = 640, h = 360): string {
 
 export const api = {
   health: () => request<{ ok: boolean; version: string; port: number }>("/api/health", undefined, 6000),
+  categories: () => request<{ groups: CategoryGroup[] }>("/api/categories", undefined, 8000),
   feed: (category: string, refresh = false) =>
     request<FeedResponse>(
       `/api/feed?category=${encodeURIComponent(category)}${refresh ? "&refresh=1" : ""}`,

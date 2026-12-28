@@ -139,7 +139,8 @@ impl BiliApp {
     fn page_meta(&self) -> (String, String) {
         match self.route {
             Route::Explore => {
-                let info = category_info(&self.category).unwrap_or(CATEGORIES[0]);
+                let info = category_info(&self.category)
+                    .unwrap_or_else(|| category_info("popular").expect("popular category exists"));
                 (
                     "发现 3D".into(),
                     format!("星轨画廊 · {} · {}", info.label, info.blurb),
@@ -197,6 +198,8 @@ impl BiliApp {
             String::new()
         };
         self.cat_sel = cat_before.clone();
+        let expanded = self.zone_expanded;
+        let mut clicked_zone: Option<u32> = None;
 
         ui.column()
             .w(SIDEBAR_W as i32)
@@ -239,10 +242,30 @@ impl BiliApp {
                                 ui.sidebar_item(&mut self.nav_sel, Route::Watch, "3D 放映厅")
                                     .icon(IconName::PlaySquare);
                             }
-                            ui.sidebar_label("内容分区");
+                            ui.sidebar_label("内容分区 · 全部主分区");
                             for info in CATEGORIES {
-                                ui.sidebar_item(&mut self.cat_sel, info.id.to_string(), info.label)
-                                    .icon(category_icon(info.id));
+                                if info.subs.is_empty() {
+                                    ui.sidebar_item(&mut self.cat_sel, info.id.to_string(), info.label)
+                                        .icon(category_icon(info.icon));
+                                    continue;
+                                }
+                                let is_open = expanded == Some(info.rid);
+                                let resp = ui
+                                    .sidebar_item(&mut self.cat_sel, info.id.to_string(), info.label)
+                                    .icon(category_icon(info.icon))
+                                    .badge(if is_open { "收起" } else { "展开" });
+                                if resp.clicked() {
+                                    clicked_zone = Some(info.rid);
+                                }
+                                if is_open {
+                                    ui.row().w_fill().pl(12).children(|ui| {
+                                        ui.column().w_fill().gap(1).children(|ui| {
+                                            for s in info.subs {
+                                                ui.sidebar_item(&mut self.cat_sel, s.id.to_string(), s.label);
+                                            }
+                                        });
+                                    });
+                                }
                             }
                             ui.sidebar_label("我的内容库");
                             ui.sidebar_item(&mut self.nav_sel, Route::Favorites, "我的收藏")
@@ -263,6 +286,21 @@ impl BiliApp {
         let cat_after = self.cat_sel.clone();
         if nav_target != self.route {
             self.navigate(nav_target);
+        } else if let Some(rid) = clicked_zone {
+            let clicked_is_active = CATEGORIES
+                .iter()
+                .find(|c| c.rid == rid)
+                .map(|c| c.id == cat_before)
+                .unwrap_or(false);
+            if clicked_is_active && expanded == Some(rid) {
+                // 再次点击当前主分区：收起二级分区列表
+                self.zone_expanded = None;
+            } else {
+                self.zone_expanded = Some(rid);
+                if cat_after != cat_before && !cat_after.is_empty() {
+                    self.select_category(&cat_after);
+                }
+            }
         } else if cat_after != cat_before && !cat_after.is_empty() {
             self.select_category(&cat_after);
         }
@@ -1183,7 +1221,7 @@ impl BiliApp {
                         // 关于
                         ui.column().w_fill().gap(8).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
                             ui.text("关于 BiliStage").text_size(16.5).font_bold();
-                            about_row(ui, "版本", "v1.0.0 · BiliStage 哔哩星幕");
+                            about_row(ui, "版本", "v1.1.0 · BiliStage 哔哩星幕");
                             about_row(
                                 ui,
                                 "技术栈",
@@ -1462,17 +1500,30 @@ impl BiliApp {
 // 通用小部件与 Canvas 绘制
 // ---------------------------------------------------------------------------
 
-fn category_icon(id: &str) -> IconName {
-    match id {
-        "popular" => IconName::Flame,
-        "all" => IconName::Star,
-        "animation" => IconName::Film,
+fn category_icon(icon: &str) -> IconName {
+    match icon {
+        "flame" => IconName::Flame,
+        "star" => IconName::Star,
+        "film" => IconName::Film,
+        "playSquare" => IconName::PlaySquare,
+        "sparkle" => IconName::Sparkle,
         "music" => IconName::Music,
-        "game" => IconName::Rocket,
-        "knowledge" => IconName::Lightbulb,
-        "digital" => IconName::Cpu,
-        "film" => IconName::Video,
-        "food" => IconName::Coffee,
+        "musicNote" => IconName::MusicNote,
+        "rocket" => IconName::Rocket,
+        "lightbulb" => IconName::Lightbulb,
+        "cpu" => IconName::Cpu,
+        "award" => IconName::Award,
+        "truck" => IconName::Truck,
+        "sun" => IconName::Sun,
+        "coffee" => IconName::Coffee,
+        "heart" => IconName::Heart,
+        "zap" => IconName::Zap,
+        "palette" => IconName::Palette,
+        "globe" => IconName::Globe,
+        "smile" => IconName::Smile,
+        "video" => IconName::Video,
+        "book" => IconName::Bookmark,
+        "monitor" => IconName::Monitor,
         _ => IconName::Compass,
     }
 }

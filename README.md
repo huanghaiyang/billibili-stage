@@ -17,8 +17,8 @@
 | **3D 星轨画廊** | 星空电视主视觉、行星轨道、3D 环形展开的封面卡片、UnrealBloom 辉光、星云与星尘；左键旋转/滚轮切换/点击中央卡片进入放映厅 |
 | **3D 曲面放映厅** | 视频贴图实时贴到带弧度的曲面巨幕上：自定义 GLSL（曲面弯曲、边缘霓虹、投影光束、浮尘粒子、底部倒影网格）+ Bloom；真实播放 B 站 720P MP4，支持暂停、拖动、音量、静音、曲屏/平面、弹幕、沉浸、自动连播 |
 | **3D 弹幕层** | 抓取视频热门评论，用 9 条固定泳道在前景漂浮滚动；统一速度、字号自适应、防追尾、防重叠 |
-| **原生 CPUI 控制台** | 纯 CPU 立即模式 GUI（`cpui 0.4.3`）：侧栏 9 大分区 + 我的收藏 / 观看历史 / 设置，顶栏搜索与刷新，底部播放条与舞台播放状态实时同步；Logo、封面占位与星空电视主视觉由 Canvas 手绘 |
-| **B 站能力** | 热门 / 排行榜（9 分区）、WBI 签名搜索（分页、标题高亮清理）、视频详情与分 P、HTML5 720P 播放地址、相关推荐、热门评论；匿名指纹 `buvid3/buvid4` 与可选 `SESSDATA` |
+| **原生 CPUI 控制台** | 纯 CPU 立即模式 GUI（`cpui 0.4.3`）：侧栏「内容分区 · 全部主分区」= 热门、全站排行 + 21 个主分区（带子分区的可展开 / 收起，共 128 个二级分区，当前项所在组自动展开）+ 我的收藏 / 观看历史 / 设置，顶栏搜索与刷新，底部播放条与舞台播放状态实时同步；Logo、封面占位与星空电视主视觉由 Canvas 手绘 |
+| **B 站能力** | 全部分区（热门 / 全站排行 / 21 个主分区 / 128 个二级分区，多级降级拉取）、WBI 签名搜索（分页、标题高亮清理）、视频详情与分 P、HTML5 720P 播放地址、相关推荐、热门评论；匿名指纹 `buvid3/buvid4` 与可选 `SESSDATA` |
 | **本地媒体网关** | `/api/img` 图片缩放转码 + 内存缓存（失败自动回退原图）；`/api/media` 视频代理透传 `Range`（206 / Content-Range），WebView2 与浏览器可直接拖动进度 |
 | **本地持久化** | 收藏、观看历史（最多 60 条、续播进度）、设置（画质 / 自动旋转 / 弹幕 / 音量 / SESSDATA）写入 `state.json`；退出重启后仍在 |
 | **独立网页版** | `bili-stage --web` 只启动本地服务，浏览器访问 `http://127.0.0.1:{port}/?standalone=1`，获得完整 3D 舞台 + 内置 Web 外壳（搜索 / 收藏 / 历史 / 设置面板） |
@@ -46,13 +46,25 @@
 
 ![独立网页版：搜索面板](shots/09-standalone-search.png)
 
+**全部分区（v1.1）**
+
+| 独立网页版：动画组展开 → 选中二级分区「手办·模玩」 | 独立网页版：主分区「电视剧」自动展开二级分区 |
+| --- | --- |
+| ![全部分区-网页版](shots/11-zones-standalone.jpg) | ![二级分区](shots/12-zones-tv-subzones.jpg) |
+
+| CPUI 原生壳：全部分区侧栏（深链 `sub-24`，动画组展开、MAD·AMV 高亮） |
+| --- |
+| ![CPUI 全部分区](shots/13-zones-cpui-shell.jpg) |
+
+> CPUI 截图为 `PrintWindow` 实拍，右侧 3D 舞台是独立 WebView2 子窗口，截图中为黑色属正常现象（见「已知限制」）。
+
 ---
 
 ## 快速开始
 
 ### 直接运行发布版
 
-1. 解压 `dist/BiliStage-1.0.0-win64.zip` 到任意目录（例如 `D:\Apps\BiliStage`）。
+1. 解压 `dist/BiliStage-1.1.0-win64.zip` 到任意目录（例如 `D:\Apps\BiliStage`）。
 2. 双击 `bili-stage.exe`。首次启动会在 exe 同级创建 `data\`、`logs\`、`tmp\`。
 3. 环境要求：Windows 10 1809+ / Windows 11 x64、**WebView2 Runtime**（Win11 自带；Win10 可安装 Evergreen Runtime）。
 4. 需要联网访问 B 站公开 Web 接口与视频 CDN。
@@ -70,9 +82,11 @@ pwsh -File scripts\build.ps1
 
 产物：
 
-- `target\release\bili-stage.exe`（约 9.8 MB，已内嵌 `web\dist` 与图标）
-- `dist\BiliStage\`（`bili-stage.exe` + `README.md` + `LICENSE`）
-- `dist\BiliStage-1.0.0-win64.zip`（约 4.6 MB）
+- `target\release\bili-stage.exe`（约 9.9 MB，已内嵌 `web\dist` 与图标）
+- `dist\BiliStage\`（`bili-stage.exe` + `README.md` + `LICENSE`，以及运行期 `data\ logs\ tmp\`）
+- `dist\BiliStage-1.1.0-win64.zip`（约 4.6 MB，压缩包内仅含 exe、README、LICENSE）
+
+> `scripts\build.ps1` 打包时只替换 `dist\BiliStage\` 内的 `bili-stage.exe / README.md / LICENSE`，保留同级 `data\ logs\ tmp\`（收藏、历史、设置与登录态）不被打包或清空。
 
 脚本会自动把 `TEMP/TMP`、npm 缓存与 Cargo target 目录都指向项目内，**不会向 C 盘写临时文件**。
 
@@ -82,7 +96,7 @@ pwsh -File scripts\build.ps1
 
 ### 1. 原生壳（CPUI 主窗口）
 
-- **侧栏**：发现 3D、3D 放映厅（带「播放中」徽标）、9 个内容分区（热门、全站排行、动画、音乐、游戏、知识、数码、影视、美食）、我的收藏、观看历史、设置。底部显示 `3D 舞台在线 / WebView2 · Vite · Three.js`。
+- **侧栏**：发现 3D、3D 放映厅（带「播放中」徽标）、**内容分区 · 全部主分区**（热门、全站排行 + 21 个主分区；带二级分区的主分区右侧有「展开 / 收起」按钮，点主分区本身也会选中并展开；展开后二级分区缩进显示，如 动画 → MAD·AMV / MMD·3D / 同人·手书 / 配音 / 手办·模玩 / 特摄 / 动漫杂谈 / 综合）、我的收藏、观看历史、设置。底部显示 `3D 舞台在线 / WebView2 · Vite · Three.js`。
 - **顶栏**：当前页面标题与副标题、搜索框（回车或点「搜索」调用 WBI 搜索）、`3D 舞台在线` 状态、`刷新`、`沉浸 3D`。
 - **播放条**：当前视频封面与标题、UP 主与清晰度、上一首 / 暂停播放 / 下一首、进度条与时间、收藏（♥）、在浏览器打开当前视频、沉浸 3D。舞台播放时，暂停、进度、时长、视频切换、收藏状态都会实时回传到这条播放条。
 - **页面切换**：离开「发现 3D / 3D 放映厅」进入搜索、收藏、历史、设置时，舞台会自动暂停并隐藏；返回时从上次进度继续播放。
@@ -93,7 +107,18 @@ pwsh -File scripts\build.ps1
 - 静止 5 秒后自动把下一张卡片转到中央（可在设置中关闭「自动环绕星轨」）。
 - 「换一批」重新拉取当前分区；切换分区会重新加载对应热门/排行榜数据。
 
-### 3. 3D 曲面放映厅
+### 3. 内容分区（支持全部分区）
+
+- 覆盖 B 站 v1 全量分区表：**23 个主入口**（`popular` 热门、`all` 全站排行 + 21 个主分区：动画、番剧、国创、音乐、舞蹈、游戏、知识、科技、运动、汽车、生活、美食、动物圈、鬼畜、时尚、资讯、娱乐、影视、纪录片、电影、电视剧）与 **128 个二级分区**（id 为 `sub-<tid>`，如 `sub-24` MAD·AMV、`sub-210` 手办·模玩、`sub-185` 国产剧）。CPUI 原生壳与独立网页版的侧栏都由 `/api/categories` 动态生成，版本升级后分区变化无需改前端。
+- 二级分区的数据拉取按以下降级链自动选择（全部走 B 站公开接口）：
+  1. 分区近期热门 `newlist_rank`（近 7 天，不足 12 条再试近 30 天）；
+  2. 二级分区最新投稿 `newlist` + 父主分区热门池（`ranking/v2` 100 条 + `newlist` 50 条）按分区名 `tname` 过滤（兼容 B 站改名：手办·模玩←模玩·周边、野生技术协会←野生技能协会、华语电影←国产电影）；
+  3. 取条目更多的结果；仍为空时退回旧接口 `ranking/region`。
+- 主分区优先 `ranking/v2`；番剧（13）、国创（167）、资讯（202）没有排行榜，自动走 `newlist_rank` → `newlist` 最新投稿。
+- 若某分区暂时没有可展示的视频（例如 B 站限流），舞台会显示明确的空态提示「该分区暂时没有可展示的视频，换一个分区试试」，空结果不写入缓存，稍后重试或切换分区即可恢复。
+- 启动深链：`BILISTAGE_START_CATEGORY=sub-24`（或 `sports`、`tv` 等）可直接打开对应主分区 / 二级分区并自动展开所属分组。
+
+### 4. 3D 曲面放映厅
 
 - 点击封面进入后自动解析并播放（匿名最高 720P 单文件 MP4，经本地 `/api/media` 代理）。
 - 进度会周期性回传到后端并写入观看历史，下次「继续播放」从上次位置接着看。
@@ -113,13 +138,13 @@ pwsh -File scripts\build.ps1
 
 - 进入沉浸模式时 CPUI 把舞台窗口扩展到整个主窗口客户区；按 `Esc` 或点舞台右上角「退出沉浸」恢复。
 
-### 4. 原生页面
+### 5. 原生页面
 
 - **搜索**：顶栏输入关键词，WBI 签名分页（每页 20 条），显示约结果总数与页码，可翻页、直接「3D 播放」。
 - **我的收藏 / 观看历史**：卡片显示真实封面、UP、播放/弹幕统计、分区、进度；支持「3D 播放 / 继续播放」、单项删除与两步确认清空。
 - **设置**：账号登录态（SESSDATA 输入 / 清除，只显示尾号）、3D 舞台（渲染画质 极致/均衡/省电、自动环绕星轨、3D 放映厅弹幕、重载 3D 舞台、在浏览器打开 3D 网页版）与关于信息。
 
-### 5. 独立网页版（无需 CPUI 窗口）
+### 6. 独立网页版（无需 CPUI 窗口）
 
 ```powershell
 # 只启动本地服务
@@ -186,6 +211,7 @@ bili-stage --help                显示帮助
 | `BILISTAGE_DATA_DIR` | 覆盖数据目录（默认：debug 为 `.runtime/data`；release 为 exe 同级 `data`） |
 | `BILISTAGE_WEB_DIST` | 显式指定磁盘前端目录（release 下也会优先使用它，方便替换皮肤/调试前端） |
 | `BILISTAGE_START_ROUTE` | 启动时直达某页：`explore` / `watch` / `search` / `favorites` / `history` / `settings`（QA/截图用） |
+| `BILISTAGE_START_CATEGORY` | 启动时直达某主分区或二级分区（如 `sports`、`tv`、`sub-24`、`sub-210`），自动展开所属分组（QA/深链用） |
 | `BILISTAGE_START_QUERY` | 配合 `BILISTAGE_START_ROUTE=search` 指定初始关键词（默认「原神」） |
 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` | 传给 WebView2 的附加参数，例如 `--remote-debugging-port=9229` 便于 CDP 调试 |
 | `BILISTAGE_BACKEND` | 仅 Vite 开发服务器使用：反代目标（默认 `http://127.0.0.1:17860`） |
@@ -215,7 +241,7 @@ bili-stage/
 │  ├─ main.rs        入口：日志、CLI、数据目录、启动 CPUI 或 --web / --stage-host
 │  ├─ app.rs         CPUI 应用状态机：路由、队列、收藏、历史、搜索、设置、舞台消息桥接
 │  ├─ ui.rs          CPUI 界面：侧栏、顶栏、播放条、各原生页面、Canvas 手绘
-│  ├─ protocol.rs    REST/WS 共享数据结构与 9 个内容分区定义
+│  ├─ protocol.rs    REST/WS 共享数据结构与全量内容分区表（23 主入口 + 128 二级分区）
 │  ├─ bili.rs        B 站 Web API 客户端：WBI 签名、Cookie、playurl、评论、相关推荐…
 │  ├─ backend.rs     Backend：缓存、状态、设置、图片缩放、Hub 广播、UiEvent
 │  ├─ server.rs      axum 路由：REST、/ws、/api/img、/api/media(Range)、静态资源
@@ -244,7 +270,7 @@ bili-stage/
 │  ├─ ARCHITECTURE.md  架构、渲染管线与关键实现说明
 │  └─ API.md           REST 与 WebSocket 协议参考
 ├─ shots/         本机真实截图（README / 文档引用）
-├─ dist/          打包产物（BiliStage\ 与 BiliStage-1.0.0-win64.zip）
+├─ dist/          打包产物（BiliStage\ 与 BiliStage-1.1.0-win64.zip）
 ├─ .runtime/      仅开发期：data / logs / tmp / npm-cache / webview2（已 gitignore）
 └─ README.md / LICENSE
 ```
@@ -274,7 +300,7 @@ pwsh -File scripts\build.ps1
 
 - `build.rs` 监听的是 `web/dist` 目录本身；若只替换了 `web/dist/assets` 内同名文件导致 Cargo 没触发重编，执行 `cargo clean -p bili-stage` 或 `cargo build --release` 前 touch `web/dist` 即可。
 - 仓库默认不跟踪 `web/dist` 与 `dist/`；克隆后先 `npm run build` 再 `cargo build`（内嵌资源表在无 `web/dist` 时为空，运行时仍有磁盘前端回退）。
-- 没有 Rust 工具链时直接运行 `dist\BiliStage-1.0.0-win64.zip` 里的 exe 即可。
+- 没有 Rust 工具链时直接运行 `dist\BiliStage-1.1.0-win64.zip` 里的 exe 即可。
 
 ---
 
@@ -291,6 +317,7 @@ pwsh -File scripts\build.ps1
 
 - **清晰度**：匿名使用 `platform=html5&high_quality=1` 单文件 MP4，实测稳定 720P；填写 `SESSDATA` 后上游若返回更高清晰度会自动采用，但 html5 接口通常仍以 720P 为上限，1080P+ 分离流（DASH/HEVC/AV1）不在当前版本范围。
 - **内容范围**：只使用 B 站公开 Web 接口，不提供直播、登录扫码、投稿、投币、评论发送等功能；部分视频（地区限制、付费、互动视频、纯番剧）可能拿不到 playurl，此时舞台会 toast 提示并跳到下一个。
+- **全部分区的数据差异**：主分区走 `ranking/v2`（近 3 天热门榜）；番剧 / 国创 / 资讯没有排行榜，返回的是最新投稿（播放量通常较低）；二级分区在不同网络环境下可能命中近期热门流，或退回父主分区热门池按 `tname` 过滤（此时部分细分投稿较少的分区可能不足 24 条，或混入父分区内同标签的视频）。若短时间内频繁切换大量分区触发 B 站 412 风控，个别分区会显示空态提示，缓存 180 秒过期后或切换其他分区即可恢复。
 - **舞台区域全黑（仅截图时）**：CPUI 是独立窗口，WebView2 是它拥有的另一个原生子窗口，`PrintWindow` 截图中间会是黑的，这是截图 API 的限制，实际显示正常（见 `shots/10-cpui-native-shell.png` 与各舞台截图）。
 - **WebView2 缺失**：启动后舞台区域显示「3D 舞台启动中」，可点「在浏览器打开 3D 网页版」退化为独立网页版；安装 WebView2 Evergreen Runtime 后即可恢复。
 - **搜索为空**：请确认网络能访问 `api.bilibili.com`，以及系统时间准确（WBI 签名使用本机时间）；可在设置中「重载 3D 舞台」或重启应用重试。

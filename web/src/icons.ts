@@ -45,6 +45,17 @@ const PATHS: Record<string, string> = {
   back: '<path d="M19 12H5"/><path d="M11 6l-6 6 6 6"/>',
   keyboard: '<rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M7 14h10"/>',
   folder: '<path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  playSquare: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 8.8l5.2 3.2-5.2 3.2z" fill="currentColor" stroke="none"/>',
+  musicNote: '<path d="M10 18V6l8-2v12"/><circle cx="7.5" cy="18" r="2.5"/><circle cx="15.5" cy="16" r="2.5"/>',
+  award: '<circle cx="12" cy="9" r="5.5"/><path d="M8.5 13.6L7 21l5-2.6 5 2.6-1.5-7.4"/>',
+  truck: '<path d="M2.5 6.5h11v9h-11z"/><path d="M13.5 10h4l3 3v2.5h-7z"/><circle cx="7" cy="17.5" r="2"/><circle cx="17" cy="17.5" r="2"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6"/>',
+  zap: '<path d="M13 2.5L4.5 13.5H11l-1 8L19.5 10H13z"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18c1.4 0 2.2-.9 2.2-2 0-.6-.2-1-.5-1.4-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.1A3.7 3.7 0 0 0 21 10.6C21 6.4 17 3 12 3z"/><circle cx="7.5" cy="11" r="1" fill="currentColor" stroke="none"/><circle cx="10" cy="7.5" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="7.5" r="1" fill="currentColor" stroke="none"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 2.7 4 6 4 9s-1.2 6.3-4 9c-2.8-2.7-4-6-4-9s1.2-6.3 4-9z"/>',
+  smile: '<circle cx="12" cy="12" r="9"/><path d="M8 14.2c1 1.5 2.3 2.3 4 2.3s3-.8 4-2.3"/><path d="M8.5 9.5h.01M15.5 9.5h.01"/>',
+  video: '<rect x="3" y="6" width="12.5" height="12" rx="2.5"/><path d="M15.5 10.5l5-3v9l-5-3z"/>',
+  monitor: '<rect x="3" y="4.5" width="18" height="12" rx="2.2"/><path d="M8.5 20h7M12 16.5V20"/>',
 };
 
 export function icon(name: keyof typeof PATHS | string, size = 18, extraClass = ""): string {

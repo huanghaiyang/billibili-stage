@@ -6,10 +6,11 @@ import { ExploreScene } from "./three/ExploreScene";
 import { CinemaOverlay, ExploreOverlay } from "./ui/overlay";
 import { StandaloneShell, type PlayerBarState, type ShellPage } from "./ui/shell";
 import {
-  CATEGORIES,
   categoryBlurb,
   categoryLabel,
+  isKnownCategory,
   normalizeQuality,
+  setCategoryGroups,
   truncate,
   type AccountInfo,
   type FeedResponse,
@@ -82,7 +83,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.0.0";
+  private version = "1.1.0";
 
   // 播放状态
   private currentCard: VideoCard | null = null;
@@ -239,6 +240,8 @@ export class StageApp {
   // ------------------------------------------------------------------
 
   async start() {
+    // 先拉取完整分区树（21 主分区 + 128 二级分区），再渲染侧栏与首屏分类标题
+    await this.loadCategories();
     this.exploreOv.setVisible(true);
     this.cinemaOv.setVisible(false);
     this.exploreOv.setCategory(this.category);
@@ -262,6 +265,16 @@ export class StageApp {
     void this.bootstrapState();
     void this.loadFeed(this.category, false);
     if (this.embed) this.connectHost();
+  }
+
+  private async loadCategories() {
+    try {
+      const resp = await api.categories();
+      setCategoryGroups(resp.groups);
+      this.shell?.setCategories();
+    } catch (err) {
+      console.warn("[BiliStage] 读取全量分区列表失败，使用内置兜底分区", err);
+    }
   }
 
   private async bootstrapState() {
@@ -486,6 +499,15 @@ export class StageApp {
   private applyFeed(feed: FeedResponse) {
     this.exploreOv.setCategory(feed.category);
     this.exploreOv.setLoading(false);
+    if (feed.items.length === 0) {
+      this.explore.setItems([]);
+      this.exploreOv.setItems([], 0);
+      this.exploreOv.setEmpty(feed.note || "该分区暂时没有可展示的视频，换一个分区试试");
+      this.queue = [];
+      this.queueIndex = 0;
+      this.updateShell();
+      return;
+    }
     this.explore.setItems(feed.items);
     this.exploreOv.setItems(feed.items, 0);
     this.queue = feed.items.slice();
@@ -528,7 +550,7 @@ export class StageApp {
   }
 
   private showExplore(category: string, fromHost: boolean) {
-    const cat = CATEGORIES.some((c) => c.id === category) ? category : this.category;
+    const cat = isKnownCategory(category) ? category : this.category;
     const changedCat = cat !== this.category;
     this.category = cat;
     this.closePanelInternal();

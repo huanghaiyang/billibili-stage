@@ -20,14 +20,14 @@
 | 进程 / 模块 | 位置 | 职责 |
 | --- | --- | --- |
 | 主进程 `bili-stage.exe` | `src/main.rs` | 解析 CLI、准备运行目录与日志、启动 Tokio 运行时 + axum 服务，然后进入 CPUI 事件循环；`--web` 模式只保留服务；`--stage-host` 模式进入舞台宿主 |
-| CPUI 原生壳 | `src/app.rs`、`src/ui.rs` | `app.rs` 为状态机（路由、内容分区、队列、收藏、历史、搜索、设置、舞台消息处理）；`ui.rs` 为立即模式界面与 Canvas 手绘（Logo、封面占位、星空电视） |
+| CPUI 原生壳 | `src/app.rs`、`src/ui.rs` | `app.rs` 为状态机（路由、全部分区与当前展开的主分区组 `zone_expanded`、队列、收藏、历史、搜索、设置、舞台消息处理）；`ui.rs` 为立即模式界面与 Canvas 手绘（Logo、封面占位、星空电视） |
 | 舞台管理（父进程侧） | `src/stage.rs` | 找到主窗口句柄后以 `--stage-host --owner <hwnd> --port <port> --data-dir <dir>` 拉起子进程；维护显隐、布局文件 `layout.txt`、退出重试（最多 4 次） |
 | 舞台宿主（子进程） | `src/stage_host.rs` | 创建无边框、拥有者为主窗口、跳过任务栏的 winit 窗口（`no_redirection_bitmap` 避免 DWM 重定向带来的闪烁）；内嵌 wry/WebView2 加载 `http://127.0.0.1:{port}/?embed=1` |
-| B 站客户端 | `src/bili.rs` | reqwest 客户端（rustls）、匿名指纹（`buvid3/buvid4`）、WBI 签名、Cookie（`SESSDATA`）、热门/排行/搜索/详情/playurl/相关推荐/评论/标签/账号 |
-| 后端聚合 | `src/backend.rs` | 持有 `BiliClient`、`StateStore`、feed 缓存（TTL 180 秒，网络失败退回旧缓存）、图片内存缓存、`Hub` 客户端集合、`UiEvent` 通道（通知 CPUI） |
+| B 站客户端 | `src/bili.rs` | reqwest 客户端（rustls）、匿名指纹（`buvid3/buvid4`）、WBI 签名、Cookie（`SESSDATA`）、热门/排行/分区近期热门 `newlist_rank`/分区投稿 `newlist`/二级分区降级链 `zone_feed`/搜索/详情/playurl/相关推荐/评论/标签/账号 |
+| 后端聚合 | `src/backend.rs` | 持有 `BiliClient`、`StateStore`、feed 缓存（TTL 180 秒，空结果不缓存，网络失败退回旧缓存）、图片内存缓存、`Hub` 客户端集合、`UiEvent` 通道（通知 CPUI） |
 | HTTP/WS 服务 | `src/server.rs` | axum 路由：REST API、`/ws`、`/api/img`、`/api/media`、静态前端（debug 磁盘优先 / release 内嵌优先）、CORS |
 | 持久化 | `src/store.rs` | `state.json` 原子写入（写 `.tmp` 再 rename），收藏、历史（最多 60 条）、设置 |
-| 共享模型 | `src/protocol.rs` | `VideoCard`、`FeedResponse`、`PlayInfo`、`Settings`、`StateSnapshot` 等 REST/WS 数据结构与 9 大内容分区 `CATEGORIES` |
+| 共享模型 | `src/protocol.rs` | `VideoCard`、`FeedResponse`、`PlayInfo`、`Settings`、`StateSnapshot` 等 REST/WS 数据结构，全量内容分区表 `CATEGORIES`（23 个主入口 + 128 个二级分区，`SubZone` / `CategoryInfo`）、`category_info()` 与 `category_groups()`（供 `/api/categories`） |
 
 ### 主进程内部的数据流
 
@@ -92,7 +92,10 @@ BiliApp（app.rs）
 | 能力 | 上游接口 | 备注 |
 | --- | --- | --- |
 | 热门 | `/x/web-interface/popular?ps=24&pn=1` | 分区 `popular` |
-| 排行榜 | `/x/web-interface/ranking/v2?rid=&type=all` | rid：0 全站 / 1 动画 / 3 音乐 / 4 游戏 / 36 知识 / 188 数码 / 181 影视 / 211 美食 |
+| 排行榜 | `/x/web-interface/ranking/v2?rid=&type=all` | 覆盖 `all` 与 18 个主分区（rid：0 全站 / 1 动画 / 3 音乐 / 4 游戏 / 5 娱乐 / 11 电视剧 / 23 电影 / 36 知识 / 119 鬼畜 / 129 舞蹈 / 155 时尚 / 160 生活 / 177 纪录片 / 181 影视 / 188 科技 / 211 美食 / 217 动物圈 / 223 汽车 / 234 运动）；番剧 13 / 国创 167 / 资讯 202 无排行榜，返回空、报错或 -400 |
+| 分区近期热门 | `/x/web-interface/newlist_rank?search_type=video&view_type=hot_rank&order=click&cate_id=<tid>&page=1&pagesize=24&time_from=YYYYMMDD&time_to=YYYYMMDD` | 与 B 站分区页同源的近期热门流，日期按北京时间（UTC+8）；二级分区优先尝试近 7 天，不足 12 条再试近 30 天；番剧 13 / 国创 167 / 资讯 202 也先试它 |
+| 分区投稿流 | `/x/web-interface/newlist?rid=<rid>&type=0&pn=1&ps=<n>` | 二级分区最新投稿；番剧 13 / 国创 167 / 资讯 202 等没有排行榜的主分区空结果时退回最新投稿 |
+| 旧分区榜 | `/x/web-interface/ranking/region?rid=<tid>` | 二级分区降级链最后兜底 |
 | 搜索 | `/x/web-interface/wbi/search/type?search_type=video&keyword=&page=&page_size=20` | WBI 签名 + `buvid3/buvid4` Cookie；标题中的 `<em class="keyword">` 由 `util::strip_html` 清理 |
 | 详情 / 分 P | `/x/web-interface/view?bvid=` | 提取 cid、pages、简介、UP、统计 |
 | 播放地址 | `/x/player/playurl?bvid=&cid=&qn=80&fnval=16&fourk=1&platform=html5&high_quality=1` | 匿名返回 720P 单文件 MP4（`durl[0]`），最多 3 段；包装成本地 `/api/media?u=` 代理地址 |
@@ -128,7 +131,7 @@ BiliApp（app.rs）
 
 - 依据 URL 参数判定模式：`?embed=1` 为舞台嵌入模式（显示舞台 + 精简叠加层，经 `/ws` 与 CPUI 通信，隐藏 `sh-*` 外壳）；`?standalone=1` 为独立网页版（显示 `StandaloneShell` 导航/顶栏/播放条/面板，不连接 WS，直接用 REST）。
 - 持有：`StageEngine`、`ExploreScene`、`CinemaScene`、`ExploreOverlay`（DOM 叠加）、`CinemaOverlay`、`DanmakuController`、`StandaloneShell`（仅独立版）。
-- 数据流：`loadFeed(category, refresh)` → `GET /api/feed`；`selectCard` → `explore.highlight`；`openCard` → `enterCinema`（`/api/video` 取详情 → `/api/play` 取播放地址 → `CinemaScene.play`）；评论 → `/api/comments` → 解析并送入 `DanmakuController`。
+- 数据流：启动时 `loadCategories()` → `GET /api/categories` → `shell.setCategories()` 渲染侧栏分区树；`loadFeed(category, refresh)` → `GET /api/feed`（`category` 可为 `popular`、`all`、主分区 id 或 `sub-<tid>`）；`selectCard` → `explore.highlight`；`openCard` → `enterCinema`（`/api/video` 取详情 → `/api/play` 取播放地址 → `CinemaScene.play`）；评论 → `/api/comments` → 解析并送入 `DanmakuController`。
 - 轮询/事件：读取 `state` 初始化收藏与历史；播放时定时上报 `/api/progress`（并回传 `playback` 消息给 CPUI）；`favorite` 切换先更新本地与舞台，再 `POST /api/favorites`。
 - 快捷键见 README；在输入框或面板打开时让位给输入/关闭面板。
 
@@ -167,14 +170,15 @@ BiliApp（app.rs）
 ### 7.5 叠加层与独立外壳
 
 - `ui/overlay.ts`：探索模式左上角分区徽标、提示条、底部信息卡（序号、标题、UP、数据、进「进入 3D 放映厅」、「换一批」、左右箭头、分页点）；放映厅右上角返回、收藏、沉浸按钮，左上角标题与清晰度，底部玻璃控制条（播放/时间/进度/音量/曲屏/弹幕）。当 `rcmd_reason` 与分区名相同时不重复显示标签。
-- `ui/shell.ts`：独立网页版专用 DOM 外壳（侧栏导航 + 顶栏搜索/刷新/沉浸 + 播放条 + 搜索/收藏/历史/设置面板），与 CPUI 原生壳的页面结构一一对应；`StageApp` 在独立模式下把阶段事件（播放状态、收藏变化、历史刷新、toast）同步给它。
-- `styles.css`：约 1300 行，深色星空玻璃拟态设计系统，CSS 变量 `--pink #FB7299`、`--cyan #22D3EE`、`--violet #A855F7`；响应式适配窄屏。
+- `ui/shell.ts`：独立网页版专用 DOM 外壳（侧栏导航 + 顶栏搜索/刷新/沉浸 + 播放条 + 搜索/收藏/历史/设置面板），与 CPUI 原生壳的页面结构一一对应；侧栏分区树在启动时由 `loadCategories()` 拉取 `GET /api/categories` 后动态渲染（`setCategories()`），主分区行 = 选中按钮 + 独立展开/收起 chevron，展开后的二级分区缩进渲染在 `.sh-subs` 中；`syncSidebar()` 只同步高亮与展开状态、不重建 DOM，`updateChrome()` 会自动展开当前分类所在分组。读取失败时退回 `types.ts` 的内置 23 项兜底分组。`StageApp` 在独立模式下把阶段事件（播放状态、收藏变化、历史刷新、toast）同步给它。
+- `styles.css`：约 2500 行，深色星空玻璃拟态设计系统，CSS 变量 `--pink #FB7299`、`--cyan #22D3EE`、`--violet #A855F7`；新增 `.sh-zone*` / `.sh-subs` / `.sh-sub*` 分区树样式；响应式适配窄屏。
 
 ---
 
 ## 8. CPUI 原生壳（`src/ui.rs`、`src/app.rs`）
 
-- 布局：左侧 232 逻辑像素侧栏（品牌手绘 Logo + 探索 + 9 分区 + 内容库 + 底部在线状态卡），顶部 64 顶栏（标题/副标题/搜索框/状态/刷新/沉浸），中间舞台占位页或原生页面，底部 86 播放条（封面、标题、UP、清晰度、上一首/播放暂停/下一首、进度条、时间、收藏、浏览器打开、沉浸、状态文案）。
+- 布局：左侧 232 逻辑像素侧栏（品牌手绘 Logo + 探索 + 内容分区 · 全部主分区 + 内容库 + 底部在线状态卡），顶部 64 顶栏（标题/副标题/搜索框/状态/刷新/沉浸），中间舞台占位页或原生页面，底部 86 播放条（封面、标题、UP、清晰度、上一首/播放暂停/下一首、进度条、时间、收藏、浏览器打开、沉浸、状态文案）。
+- 分区树：`ui.rs` 遍历 `CATEGORIES` 的 23 个主入口；带 `subs` 的主分区渲染为「主按钮 + 展开/收起徽标」，点击主按钮选中并展开（再次点击已选中且展开的主分区则收起），展开后在 `pl(12)` 缩进列里渲染 `sub-<tid>` 二级分区；`app.rs::zone_expanded` 记录当前展开组，`select_category` 与舞台回传的 `stage_route` 会自动展开所属组；`BILISTAGE_START_CATEGORY` 深链启动时生效。图标由 `category_icon(icon)` 按 icon 键映射到 CPUI 图标。
 - 手绘资源：品牌 Logo、视频封面占位、星空电视主视觉用 cpui Canvas 指令绘制；真实封面通过 `backend.image_bytes` 走内存缓存加载成贴图。
 - 页面：
   - **探索 / 放映厅**：中间是「舞台占位页」（当 WebView2 舞台未连接或启动中时显示提示 + 重试 / 浏览器打开按钮）；舞台在线时 WebView2 子窗口正好覆盖这一块。
@@ -222,7 +226,7 @@ BiliApp（app.rs）
 
 ## 11. 测试与验证方式
 
-- **Rust 单元测试**（`cargo test --lib`）：协议分区唯一性、SESSDATA 脱敏、WBI 参数编码（保留 `-._~`、中文 URL 编码、参数排序）、URL 白名单/规范化、`util` 格式化与 HTML 清理、`store` 持久化/历史裁剪/设置更新、`Hub` 连接边界与广播等。
+- **Rust 单元测试**（`cargo test --lib`，26 项）：协议分区唯一性/覆盖度（23 个主入口 + 128 个二级分区、主分区与 `sub-<tid>` 双向可解析）、SESSDATA 脱敏、WBI 参数编码（保留 `-._~`、中文 URL 编码、参数排序）、北京时间日期换算与 `newlist_rank` 卡片解析、父分区卡片按 `tname` 过滤（含改名别名）、URL 白名单/规范化、`util` 格式化与 HTML 清理、`store` 持久化/历史裁剪/设置更新、`Hub` 连接边界与广播等。
 - **前端类型检查**：`npm run build` 内含 `tsc --noEmit`（由 `package.json` 的 build 脚本执行）与 Vite 产物压缩。
 - **实机联调**：
   - WebView2 通过 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9229` 暴露 CDP，可读取 `window.__BILISTAGE__` 状态、截图、验证 GPU 渲染器、播放时间推进与错误为空；

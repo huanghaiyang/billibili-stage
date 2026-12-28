@@ -42,7 +42,7 @@
   "settings": PublicSettings,
   "account": { "logged_in": false, "uname": "", "mid": 0, "face": "", "level": 0 },
   "data_dir": "D:\\sgames\\bili-stage\\.runtime\\data",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }
 ```
 
@@ -53,6 +53,7 @@
 | 方法 | 路径 | 查询 / 请求体 | 返回 |
 | --- | --- | --- | --- |
 | GET | `/api/health` | — | `{ ok: true, name: "BiliStage", version, port, stage_clients }` |
+| GET | `/api/categories` | — | `{ groups: [CategoryGroup] }`（全量分区树，见 2.1） |
 | GET | `/api/feed` | `category`（默认 `popular`）、`refresh`（`true/false`，默认 false） | `FeedResponse` |
 | GET | `/api/search` | `q`（必填）、`page`（默认 1） | `SearchResponse` |
 | GET | `/api/video` | `bvid` | `VideoDetail` |
@@ -71,10 +72,46 @@
 | GET | `/ws` | — | WebSocket 升级（见第 3 节） |
 | GET | 其他任意路径 | — | 前端静态资源（找不到回退 `index.html`） |
 
-### 2.1 `GET /api/feed`
+### 2.1 `GET /api/feed` 与 `GET /api/categories`
 
-- `category`：`popular`（热门，B 站 `/x/web-interface/popular`，请求最多 24 条）或排行榜分区 id：`all`、`animation`、`music`、`game`、`knowledge`、`digital`、`film`、`food`（B 站 `ranking/v2`，请求最多 24 条；实际条数以上游返回与过滤结果为准）。
-- 服务端缓存 180 秒；`refresh=true` 强制重新拉取。网络失败时返回上次缓存并把 `source` 改为 `"cache"`、`note` 标明原因。
+**全量分区**：共 23 个主入口 = `popular`（热门）+ `all`（全站排行）+ 21 个主分区，21 个主分区下共 **128 个二级分区**。已发布版本中的分区 id（`popular/all/animation/music/game/knowledge/digital/film/food`）保持不变；`digital` 按 B 站 v1 分区表（rid 188）显示为「科技」。二级分区 id 统一为 `sub-<tid>`。
+
+| 主分区 id | 名称 | B 站 rid | 拉取方式 | 二级分区数 |
+| --- | --- | --- | --- | --- |
+| `popular` | 热门 | — | `popular` 接口 | 0 |
+| `all` | 全站排行 | 0 | `ranking/v2` | 0 |
+| `animation` | 动画 | 1 | `ranking/v2` | 8 |
+| `bangumi` | 番剧 | 13 | 近期热门 `newlist_rank` → `newlist` | 4 |
+| `guochuang` | 国创 | 167 | 近期热门 `newlist_rank` → `newlist` | 5 |
+| `music` | 音乐 | 3 | `ranking/v2` | 12 |
+| `dance` | 舞蹈 | 129 | `ranking/v2` | 7 |
+| `game` | 游戏 | 4 | `ranking/v2` | 8 |
+| `knowledge` | 知识 | 36 | `ranking/v2` | 8 |
+| `digital` | 科技 | 188 | `ranking/v2` | 5 |
+| `sports` | 运动 | 234 | `ranking/v2` | 6 |
+| `car` | 汽车 | 223 | `ranking/v2` | 8 |
+| `life` | 生活 | 160 | `ranking/v2` | 8 |
+| `food` | 美食 | 211 | `ranking/v2` | 5 |
+| `animal` | 动物圈 | 217 | `ranking/v2` | 6 |
+| `kichiku` | 鬼畜 | 119 | `ranking/v2` | 5 |
+| `fashion` | 时尚 | 155 | `ranking/v2` | 4 |
+| `information` | 资讯 | 202 | 近期热门 `newlist_rank` → `newlist` | 4 |
+| `ent` | 娱乐 | 5 | `ranking/v2` | 7 |
+| `film` | 影视 | 181 | `ranking/v2` | 8 |
+| `documentary` | 纪录片 | 177 | `ranking/v2` | 4 |
+| `movie` | 电影 | 23 | `ranking/v2` | 4 |
+| `tv` | 电视剧 | 11 | `ranking/v2` | 2 |
+
+**数据源与降级链**
+
+- `popular`：B 站 `/x/web-interface/popular`，最多 24 条。
+- `ranking`（主分区 / `all`）：`/x/web-interface/ranking/v2?rid={rid}&type=all`，最多 24 条；返回空或失败时（番剧 13、国创 167、资讯 202 没有排行榜），先试 `/x/web-interface/newlist_rank?...&cate_id={rid}` 近 7 天热门，不足 12 条再退回 `/x/web-interface/newlist?rid={rid}` 最新投稿。
+- `zone`（二级分区）：`/api/feed` 的 `kind` 为 `"zone"`，`label` 为二级分区名，`blurb` 形如「动画 · 二级分区」。服务端按以下顺序合并：
+  1. `newlist_rank?search_type=video&view_type=hot_rank&order=click&cate_id={tid}&page=1&pagesize=24&time_from=YYYYMMDD&time_to=YYYYMMDD`（北京时间）：先取近 7 天，条目不足 12 条再取近 30 天；
+  2. 二级分区 `newlist?rid={tid}` 最新投稿 + 父主分区热门池（`ranking/v2` 100 条 + `newlist` 50 条）按 `tname` 过滤的候选（含改名别名：手办·模玩←模玩·周边、野生技术协会←野生技能协会、华语电影←国产电影）；
+  3. 取 1 与 2 中条目更多的一组；仍为空时退回旧接口 `/x/web-interface/ranking/region?rid={tid}`；
+  4. 全部为空时返回空列表，`note` 为「该分区暂时没有可展示的视频，换一个分区试试」。
+- 服务端缓存 180 秒（空结果不缓存）；`refresh=true` 强制重新拉取。网络失败时返回上次缓存并把 `source` 改为 `"cache"`、`note` 标明原因。
 
 ```json
 {
@@ -88,6 +125,37 @@
   "note": null
 }
 ```
+
+#### `GET /api/categories`
+
+返回完整分区树，供 CPUI 侧栏与独立网页版动态渲染（含图标键与每个主分区下的二级分区）：
+
+```json
+{
+  "groups": [
+    {
+      "id": "popular", "label": "热门", "rid": 0, "kind": "popular",
+      "blurb": "全站正在流行", "icon": "flame", "subs": []
+    },
+    {
+      "id": "all", "label": "全站排行", "rid": 0, "kind": "ranking",
+      "blurb": "全站综合榜", "icon": "star", "subs": []
+    },
+    {
+      "id": "animation", "label": "动画", "rid": 1, "kind": "ranking",
+      "blurb": "手书 · MAD · 动漫杂谈", "icon": "film",
+      "subs": [
+        { "id": "sub-24", "label": "MAD·AMV", "tid": 24, "blurb": "动画 · 二级分区" },
+        { "id": "sub-25", "label": "MMD·3D", "tid": 25, "blurb": "动画 · 二级分区" }
+      ]
+    }
+  ]
+}
+```
+
+- 数组顺序与 B 站 v1 分区表一致：`popular`、`all`、21 个主分区（共 23 项），`subs` 合计 128 项。
+- `icon` 为 CPUI / 前端共用的图标键（`flame`、`star`、`film`、`playSquare`、`sparkle`、`music`、`musicNote`、`rocket`、`lightbulb`、`cpu`、`award`、`truck`、`sun`、`coffee`、`heart`、`zap`、`palette`、`globe`、`smile`、`video`、`book`、`monitor`）。
+- 二级分区同样可直接传给 `/api/feed?category=sub-<tid>`；例如 `sub-24`（MAD·AMV）、`sub-210`（手办·模玩）、`sub-185`（国产剧）、`sub-252`（仿妆cos）、`sub-71`（综艺）。
 
 ### 2.2 `GET /api/search`
 

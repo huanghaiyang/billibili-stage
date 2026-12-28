@@ -85,17 +85,26 @@ try {
 
     if (-not $SkipPackage) {
         Write-Host '[4/4] 打包 dist…' -ForegroundColor Cyan
-        $dist = Join-Path $root 'dist\BiliStage'
-        if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
-        New-Item -ItemType Directory -Force -Path $dist | Out-Null
-        Copy-Item $exe (Join-Path $dist 'bili-stage.exe')
+        # 先在 .runtime\pkg 组出干净的发布目录再压缩，避免把运行期 data/logs/tmp 打进 zip
+        $pkg = Join-Path $runtime 'pkg\BiliStage'
+        if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }
+        New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+        Copy-Item $exe (Join-Path $pkg 'bili-stage.exe')
         foreach ($f in @('README.md', 'LICENSE')) {
             $src = Join-Path $root $f
-            if (Test-Path $src) { Copy-Item $src (Join-Path $dist $f) }
+            if (Test-Path $src) { Copy-Item $src (Join-Path $pkg $f) }
         }
         $zip = Join-Path $root "dist\BiliStage-$version-win64.zip"
         if (Test-Path $zip) { Remove-Item -Force $zip }
-        Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip -CompressionLevel Optimal
+        Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $zip -CompressionLevel Optimal
+
+        # 覆盖 dist\BiliStage 时只替换发布文件，保留同级 data/logs/tmp（收藏、历史、设置与登录态）
+        $dist = Join-Path $root 'dist\BiliStage'
+        New-Item -ItemType Directory -Force -Path $dist | Out-Null
+        foreach ($f in @('bili-stage.exe', 'README.md', 'LICENSE')) {
+            $src = Join-Path $pkg $f
+            if (Test-Path $src) { Copy-Item $src (Join-Path $dist $f) -Force }
+        }
         Write-Host '构建完成：' -ForegroundColor Green
         Write-Host "  exe : $exe ($([math]::Round((Get-Item $exe).Length / 1MB, 2)) MB)" -ForegroundColor Green
         Write-Host "  dir : $dist" -ForegroundColor Green

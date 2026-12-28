@@ -22,7 +22,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::backend::{APP_VERSION, Backend, UiEvent};
 use crate::bili::BiliError;
-use crate::protocol::{FavoriteRequest, ProgressRequest, SettingsPatch};
+use crate::protocol::{FavoriteRequest, ProgressRequest, SettingsPatch, category_groups};
 use crate::store::is_allowed_host;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
@@ -61,6 +61,7 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 fn router(backend: Arc<Backend>) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/categories", get(api_categories))
         .route("/api/feed", get(api_feed))
         .route("/api/search", get(api_search))
         .route("/api/video", get(api_video))
@@ -109,6 +110,10 @@ async fn health(State(b): State<Arc<Backend>>) -> Json<Value> {
         "port": b.port(),
         "stage_clients": b.hub.client_count(),
     }))
+}
+
+async fn api_categories() -> Json<Value> {
+    Json(json!({ "groups": category_groups() }))
 }
 
 #[derive(Deserialize)]

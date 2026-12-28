@@ -134,30 +134,102 @@ export interface SettingsPatch {
   volume?: number;
 }
 
-export interface CategoryInfo {
+export interface SubCategory {
   id: string;
   label: string;
+  tid: number;
   blurb: string;
 }
 
-export const CATEGORIES: CategoryInfo[] = [
-  { id: "popular", label: "热门", blurb: "全站正在流行" },
-  { id: "all", label: "全站排行", blurb: "全站综合榜" },
-  { id: "animation", label: "动画", blurb: "番剧与手书" },
-  { id: "music", label: "音乐", blurb: "原创与翻唱" },
-  { id: "game", label: "游戏", blurb: "实况与攻略" },
-  { id: "knowledge", label: "知识", blurb: "社科 · 科普" },
-  { id: "digital", label: "数码", blurb: "硬件与评测" },
-  { id: "film", label: "影视", blurb: "剪辑与解说" },
-  { id: "food", label: "美食", blurb: "探店与料理" },
+export interface CategoryGroup {
+  id: string;
+  label: string;
+  rid: number;
+  kind: string;
+  blurb: string;
+  icon: string;
+  subs: SubCategory[];
+}
+
+/**
+ * 分区树兜底（本地 /api/categories 不可用时使用，只含 23 个主入口）。
+ * 正常情况下启动时从 Rust 端 /api/categories 拉取完整的 21 主分区 + 128 二级分区。
+ */
+export const FALLBACK_GROUPS: CategoryGroup[] = [
+  { id: "popular", label: "热门", rid: 0, kind: "popular", blurb: "全站正在流行", icon: "flame", subs: [] },
+  { id: "all", label: "全站排行", rid: 0, kind: "ranking", blurb: "全站综合榜", icon: "star", subs: [] },
+  { id: "animation", label: "动画", rid: 1, kind: "ranking", blurb: "手书 · MAD · 动漫杂谈", icon: "film", subs: [] },
+  { id: "bangumi", label: "番剧", rid: 13, kind: "ranking", blurb: "新番 · 完结动画 · 官方延伸", icon: "playSquare", subs: [] },
+  { id: "guochuang", label: "国创", rid: 167, kind: "ranking", blurb: "国产动画 · 原创 · 布袋戏", icon: "sparkle", subs: [] },
+  { id: "music", label: "音乐", rid: 3, kind: "ranking", blurb: "原创 · 翻唱 · 演奏", icon: "music", subs: [] },
+  { id: "dance", label: "舞蹈", rid: 129, kind: "ranking", blurb: "宅舞 · 街舞 · 国风", icon: "musicNote", subs: [] },
+  { id: "game", label: "游戏", rid: 4, kind: "ranking", blurb: "实况 · 电竞 · 手游", icon: "rocket", subs: [] },
+  { id: "knowledge", label: "知识", rid: 36, kind: "ranking", blurb: "科普 · 历史 · 财经", icon: "lightbulb", subs: [] },
+  { id: "digital", label: "科技", rid: 188, kind: "ranking", blurb: "数码 · 软件 · 计算机", icon: "cpu", subs: [] },
+  { id: "sports", label: "运动", rid: 234, kind: "ranking", blurb: "篮球 · 足球 · 健身", icon: "award", subs: [] },
+  { id: "car", label: "汽车", rid: 223, kind: "ranking", blurb: "新车 · 评测 · 改装", icon: "truck", subs: [] },
+  { id: "life", label: "生活", rid: 160, kind: "ranking", blurb: "搞笑 · 日常 · 手工", icon: "sun", subs: [] },
+  { id: "food", label: "美食", rid: 211, kind: "ranking", blurb: "制作 · 探店 · 测评", icon: "coffee", subs: [] },
+  { id: "animal", label: "动物圈", rid: 217, kind: "ranking", blurb: "喵星人 · 汪星人 · 野生动物", icon: "heart", subs: [] },
+  { id: "kichiku", label: "鬼畜", rid: 119, kind: "ranking", blurb: "鬼畜调教 · 音MAD · 剧场", icon: "zap", subs: [] },
+  { id: "fashion", label: "时尚", rid: 155, kind: "ranking", blurb: "美妆 · 穿搭 · 潮流", icon: "palette", subs: [] },
+  { id: "information", label: "资讯", rid: 202, kind: "ranking", blurb: "热点 · 环球 · 社会", icon: "globe", subs: [] },
+  { id: "ent", label: "娱乐", rid: 5, kind: "ranking", blurb: "综艺 · 明星 · 娱乐杂谈", icon: "smile", subs: [] },
+  { id: "film", label: "影视", rid: 181, kind: "ranking", blurb: "影视杂谈 · 剪辑 · 整活", icon: "video", subs: [] },
+  { id: "documentary", label: "纪录片", rid: 177, kind: "ranking", blurb: "人文 · 自然 · 军事", icon: "book", subs: [] },
+  { id: "movie", label: "电影", rid: 23, kind: "ranking", blurb: "华语 · 欧美 · 日本电影", icon: "film", subs: [] },
+  { id: "tv", label: "电视剧", rid: 11, kind: "ranking", blurb: "国产剧 · 海外剧", icon: "monitor", subs: [] },
 ];
 
+let groups: CategoryGroup[] = FALLBACK_GROUPS;
+const categoryIndex = new Map<string, { group: CategoryGroup; sub?: SubCategory }>();
+
+function rebuildCategoryIndex() {
+  categoryIndex.clear();
+  for (const g of groups) {
+    categoryIndex.set(g.id, { group: g });
+    for (const s of g.subs ?? []) categoryIndex.set(s.id, { group: g, sub: s });
+  }
+}
+rebuildCategoryIndex();
+
+/** 用 /api/categories 返回的完整分区树替换兜底数据。 */
+export function setCategoryGroups(next: CategoryGroup[]) {
+  if (!Array.isArray(next) || next.length === 0) return;
+  groups = next;
+  rebuildCategoryIndex();
+}
+
+export function categoryGroups(): CategoryGroup[] {
+  return groups;
+}
+
+export function isKnownCategory(id: string): boolean {
+  return categoryIndex.has(id);
+}
+
 export function categoryLabel(id: string): string {
-  return CATEGORIES.find((c) => c.id === id)?.label ?? id;
+  const hit = categoryIndex.get(id);
+  return hit?.sub?.label ?? hit?.group.label ?? id;
 }
 
 export function categoryBlurb(id: string): string {
-  return CATEGORIES.find((c) => c.id === id)?.blurb ?? "";
+  const hit = categoryIndex.get(id);
+  return hit?.sub?.blurb ?? hit?.group.blurb ?? "";
+}
+
+/** 分类所属的主分区组（二级分区返回父组）。 */
+export function categoryGroupOf(id: string): CategoryGroup | undefined {
+  return categoryIndex.get(id)?.group;
+}
+
+export function categoryIconKey(id: string): string {
+  return categoryIndex.get(id)?.group.icon ?? "compass";
+}
+
+export function subCategoryCount(groupId: string): number {
+  const hit = categoryIndex.get(groupId);
+  return hit?.group.subs?.length ?? 0;
 }
 
 /** 舞台播放状态（与 CPUI 的 playback 事件同构）。 */
