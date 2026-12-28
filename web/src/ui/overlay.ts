@@ -2,13 +2,27 @@ import { icon } from "../icons";
 import {
   categoryBlurb,
   categoryLabel,
+  DANMAKU_AREA_OPTIONS,
+  DANMAKU_DENSITY_OPTIONS,
+  DANMAKU_OPACITY_OPTIONS,
+  DANMAKU_SCALE_OPTIONS,
+  DANMAKU_SPEED_OPTIONS,
   escapeHtml,
   formatCount,
   formatDuration,
+  normalizeDanmakuSettings,
   truncate,
+  type DanmakuSettings,
   type PlaybackState,
   type VideoCard,
 } from "../types";
+
+export interface QualityMenuItem {
+  value: string;
+  label: string;
+  /** 是否为本次播放实际命中的档位（上游可能降档，如匿名播放 PGC 只有 360P） */
+  current?: boolean;
+}
 
 function metaItem(svg: string, text: string, cls = ""): string {
   return `<span class="meta-item ${cls}">${icon(svg, 14)}<span>${escapeHtml(text)}</span></span>`;
@@ -245,6 +259,8 @@ export interface CinemaOverlayCallbacks {
   onToggleMute: () => void;
   onToggleCurve: () => void;
   onToggleDanmaku: () => void;
+  onSelectQuality: (value: string) => void;
+  onDanmakuSettings: (patch: Partial<DanmakuSettings>) => void;
   onToggleFavorite: () => void;
   onImmersive: () => void;
   onRetry: () => void;
@@ -255,7 +271,17 @@ export class CinemaOverlay {
   readonly root: HTMLElement;
   private titleEl!: HTMLElement;
   private upEl!: HTMLElement;
-  private qualityEl!: HTMLElement;
+  private qualityEl!: HTMLButtonElement;
+  private qualityMenuEl!: HTMLElement;
+  private dmPanelEl!: HTMLElement;
+  private dmBodyEl!: HTMLElement;
+  private dmSettingsBtn!: HTMLButtonElement;
+  private dmPanelOpen = false;
+  private qualityMenuOpen = false;
+  private qualityLabel = "高清 720P";
+  private qualityItems: QualityMenuItem[] = [];
+  private qualityValue = "auto";
+  private dmSettings: DanmakuSettings = normalizeDanmakuSettings({});
   private favBtn!: HTMLButtonElement;
   private immersiveBtn!: HTMLButtonElement;
   private loadingEl!: HTMLElement;
@@ -298,7 +324,10 @@ export class CinemaOverlay {
           <div class="cin-title" id="cin-title">3D 放映厅</div>
           <div class="cin-sub">
             <span id="cin-up">UP 主</span><span class="sep">·</span>
-            <span id="cin-quality" class="quality-tag">高清 720P</span><span class="sep">·</span>
+            <span class="quality-wrap">
+              <button id="cin-quality" class="quality-tag clickable" data-act="quality-menu" title="调整视频清晰度" aria-haspopup="listbox" aria-expanded="false"><span class="q-text">高清 720P</span><span class="caret">${icon("chevronRight", 11)}</span></button>
+              <div class="pop-menu" id="cin-quality-menu" role="listbox" aria-label="视频清晰度" hidden></div>
+            </span><span class="sep">·</span>
             <span>3D 曲面放映厅</span>
           </div>
         </div>
@@ -338,14 +367,27 @@ export class CinemaOverlay {
         <div class="dock-pills">
           <button class="pill-toggle on" id="cin-curve" data-act="curve" title="切换曲面 / 平面银幕（C）">${icon("film", 14)} <span>曲面屏</span></button>
           <button class="pill-toggle on" id="cin-danmaku" data-act="danmaku" title="开关弹幕层（D）">${icon("sparkles", 14)} <span>弹幕 开</span></button>
+          <button class="pill-toggle icon-only" id="cin-dm-settings" data-act="danmaku-settings" title="弹幕设置（不透明度 / 字号 / 速度 / 密度 / 区域）" aria-label="弹幕设置" aria-expanded="false">${icon("settings", 14)}</button>
         </div>
+      </div>
+
+      <div class="dm-panel glass-strong" id="cin-dm-panel" hidden>
+        <div class="dm-panel-head">
+          <b>弹幕设置</b>
+          <button class="icon-btn sm" data-act="dm-close" title="关闭" aria-label="关闭弹幕设置">${icon("close", 14)}</button>
+        </div>
+        <div class="dm-panel-body" id="cin-dm-body"></div>
       </div>
     `;
     container.appendChild(this.root);
 
     this.titleEl = this.q("#cin-title");
     this.upEl = this.q("#cin-up");
-    this.qualityEl = this.q("#cin-quality");
+    this.qualityEl = this.q<HTMLButtonElement>("#cin-quality");
+    this.qualityMenuEl = this.q("#cin-quality-menu");
+    this.dmPanelEl = this.q("#cin-dm-panel");
+    this.dmBodyEl = this.q("#cin-dm-body");
+    this.dmSettingsBtn = this.q<HTMLButtonElement>("#cin-dm-settings");
     this.favBtn = this.q<HTMLButtonElement>("#cin-fav");
     this.immersiveBtn = this.q<HTMLButtonElement>("#cin-immersive");
     this.loadingEl = this.q("#cin-loading");
@@ -365,9 +407,54 @@ export class CinemaOverlay {
     this.danmakuBtn = this.q<HTMLButtonElement>("#cin-danmaku");
 
     this.root.addEventListener("click", (ev) => {
-      const btn = (ev.target as HTMLElement).closest<HTMLElement>("[data-act]");
-      if (!btn) return;
+      const target = ev.target as HTMLElement;
+
+      // 弹幕设置面板内的选项
+      const dmOpt = target.closest<HTMLElement>(
+        "[data-dm-opacity],[data-dm-scale],[data-dm-speed],[data-dm-density],[data-dm-area],[data-dm-toggle]",
+      );
+      if (dmOpt) {
+        if (dmOpt.hasAttribute("data-dm-toggle")) {
+          this.cb.onToggleDanmaku();
+        } else if (dmOpt.dataset.dmOpacity !== undefined) {
+          this.cb.onDanmakuSettings({ opacity: Number(dmOpt.dataset.dmOpacity) });
+        } else if (dmOpt.dataset.dmScale !== undefined) {
+          this.cb.onDanmakuSettings({ scale: Number(dmOpt.dataset.dmScale) });
+        } else if (dmOpt.dataset.dmSpeed !== undefined) {
+          this.cb.onDanmakuSettings({ speed: Number(dmOpt.dataset.dmSpeed) });
+        } else if (dmOpt.dataset.dmDensity !== undefined) {
+          this.cb.onDanmakuSettings({ density: dmOpt.dataset.dmDensity as DanmakuSettings["density"] });
+        } else if (dmOpt.dataset.dmArea !== undefined) {
+          this.cb.onDanmakuSettings({ area: dmOpt.dataset.dmArea as DanmakuSettings["area"] });
+        }
+        return;
+      }
+      // 清晰度菜单选项
+      const qOpt = target.closest<HTMLElement>("[data-q]");
+      if (qOpt) {
+        const value = qOpt.dataset.q || "auto";
+        this.closePopups();
+        this.cb.onSelectQuality(value);
+        return;
+      }
+      // 点击弹层空白处不关闭
+      if (target.closest("#cin-dm-panel") || target.closest("#cin-quality-menu")) return;
+
+      const btn = target.closest<HTMLElement>("[data-act]");
+      if (!btn) {
+        this.closePopups();
+        return;
+      }
       const act = btn.dataset.act;
+      if (act === "quality-menu") {
+        this.setQualityMenuOpen(!this.qualityMenuOpen);
+        return;
+      }
+      if (act === "danmaku-settings") {
+        this.setDmPanelOpen(!this.dmPanelOpen);
+        return;
+      }
+      this.closePopups();
       switch (act) {
         case "back":
           this.cb.onBack();
@@ -447,10 +534,12 @@ export class CinemaOverlay {
     this.root.classList.toggle("is-active", visible);
     if (!visible) {
       this.scrubbing = false;
+      this.closePopups();
     }
   }
 
   setVideo(video: VideoCard, favorite: boolean) {
+    this.closePopups();
     this.titleEl.textContent = video.title;
     this.titleEl.title = video.title;
     this.upEl.textContent = video.author ? `UP · ${video.author}` : "B 站视频";
@@ -468,7 +557,115 @@ export class CinemaOverlay {
   }
 
   setQuality(label: string) {
-    this.qualityEl.textContent = label || "高清 720P";
+    this.qualityLabel = label || "高清 720P";
+    const span = this.qualityEl.querySelector<HTMLElement>(".q-text");
+    if (span) span.textContent = this.qualityLabel;
+    else this.qualityEl.textContent = this.qualityLabel;
+  }
+
+  /** 更新清晰度下拉菜单：options 由页面的 accept_quality 生成，activeValue 为用户当前偏好 slug。 */
+  setQualityOptions(options: QualityMenuItem[], activeValue: string) {
+    this.qualityItems = options;
+    this.qualityValue = activeValue || "auto";
+    this.renderQualityMenu();
+  }
+
+  private renderQualityMenu() {
+    if (this.qualityItems.length === 0) {
+      this.qualityMenuEl.innerHTML = `<div class="pop-empty">正在获取可用清晰度…</div>`;
+      return;
+    }
+    this.qualityMenuEl.innerHTML = this.qualityItems
+      .map((opt) => {
+        const active = opt.value === this.qualityValue;
+        return `<button class="pop-item${active ? " active" : ""}" data-q="${escapeHtml(opt.value)}" role="option" aria-selected="${active}">
+          <span class="pop-item-label">${escapeHtml(opt.label)}${opt.current ? `<span class="pop-item-tag">当前实际</span>` : ""}</span>
+          <span class="pop-item-check">${active ? icon("check", 14) : ""}</span>
+        </button>`;
+      })
+      .join("");
+  }
+
+  private setQualityMenuOpen(open: boolean) {
+    this.qualityMenuOpen = open;
+    this.qualityMenuEl.hidden = !open;
+    this.qualityEl.classList.toggle("open", open);
+    this.qualityEl.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) this.setDmPanelOpen(false);
+  }
+
+  private setDmPanelOpen(open: boolean) {
+    this.dmPanelOpen = open;
+    this.dmPanelEl.hidden = !open;
+    this.dmSettingsBtn.classList.toggle("on", open);
+    this.dmSettingsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      this.renderDmBody();
+      this.setQualityMenuOpen(false);
+    }
+  }
+
+  private closePopups(): boolean {
+    const had = this.qualityMenuOpen || this.dmPanelOpen;
+    if (this.qualityMenuOpen) this.setQualityMenuOpen(false);
+    if (this.dmPanelOpen) this.setDmPanelOpen(false);
+    return had;
+  }
+
+  /** 外部（切换视频、Esc）关闭弹出层；返回关闭前是否有弹层处于打开状态。 */
+  closeMenus(): boolean {
+    return this.closePopups();
+  }
+
+  /** 同步弹幕设置到面板（即时生效、打开状态时实时重绘选中项）。 */
+  setDanmakuSettings(next: Partial<DanmakuSettings>) {
+    this.dmSettings = normalizeDanmakuSettings({ ...this.dmSettings, ...next });
+    if (this.dmPanelOpen) this.renderDmBody();
+  }
+
+  private renderDmBody() {
+    const s = this.dmSettings;
+    const pct = (v: number) => `${Math.round(v * 100)}%`;
+    const seg = (attr: string, value: string, label: string, active: boolean) =>
+      `<button class="seg-btn${active ? " active" : ""}" data-${attr}="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
+    const scaleLabel = (v: number) => (v <= 0.85 ? "小" : v <= 1.05 ? "中" : v <= 1.3 ? "大" : "特大");
+    const speedLabel = (v: number) => (v < 0.85 ? "慢" : v < 1.2 ? "标准" : "快");
+    this.dmBodyEl.innerHTML = `
+      <div class="dm-row">
+        <span class="dm-label">弹幕开关</span>
+        <div class="dm-control"><button class="dm-switch${this.danmakuOn ? " on" : ""}" data-dm-toggle>${this.danmakuOn ? "已开启" : "已关闭"}</button></div>
+      </div>
+      <div class="dm-row">
+        <span class="dm-label">不透明度<em>${pct(s.opacity)}</em></span>
+        <div class="dm-control seg">${DANMAKU_OPACITY_OPTIONS.map((v) =>
+          seg("dm-opacity", String(v), pct(v), Math.abs(s.opacity - v) < 0.03),
+        ).join("")}</div>
+      </div>
+      <div class="dm-row">
+        <span class="dm-label">字号<em>${scaleLabel(s.scale)}</em></span>
+        <div class="dm-control seg">${DANMAKU_SCALE_OPTIONS.map((v) =>
+          seg("dm-scale", String(v), scaleLabel(v), Math.abs(s.scale - v) < 0.03),
+        ).join("")}</div>
+      </div>
+      <div class="dm-row">
+        <span class="dm-label">速度<em>${speedLabel(s.speed)}</em></span>
+        <div class="dm-control seg">${DANMAKU_SPEED_OPTIONS.map((v) =>
+          seg("dm-speed", String(v), speedLabel(v), Math.abs(s.speed - v) < 0.03),
+        ).join("")}</div>
+      </div>
+      <div class="dm-row">
+        <span class="dm-label">密度<em>${DANMAKU_DENSITY_OPTIONS.find((o) => o.value === s.density)?.label ?? "标准"}</em></span>
+        <div class="dm-control seg">${DANMAKU_DENSITY_OPTIONS.map((o) =>
+          seg("dm-density", o.value, o.label, s.density === o.value),
+        ).join("")}</div>
+      </div>
+      <div class="dm-row">
+        <span class="dm-label">显示区域<em>${DANMAKU_AREA_OPTIONS.find((o) => o.value === s.area)?.label ?? "全屏"}</em></span>
+        <div class="dm-control seg">${DANMAKU_AREA_OPTIONS.map((o) =>
+          seg("dm-area", o.value, o.label, s.area === o.value),
+        ).join("")}</div>
+      </div>
+    `;
   }
 
   setFavorite(favorite: boolean) {
@@ -554,6 +751,7 @@ export class CinemaOverlay {
     this.danmakuOn = on;
     this.danmakuBtn.classList.toggle("on", on);
     this.danmakuBtn.innerHTML = `${icon("sparkles", 14)} <span>弹幕 ${on ? "开" : "关"}</span>`;
+    if (this.dmPanelOpen) this.renderDmBody();
   }
 
   setImmersive(on: boolean) {

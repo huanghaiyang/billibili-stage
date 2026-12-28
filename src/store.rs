@@ -186,7 +186,41 @@ impl Store {
                 s.danmaku = v;
             }
             if let Some(v) = patch.volume {
-                s.volume = v.clamp(0.0, 1.0);
+                s.volume = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.85 };
+            }
+            if let Some(v) = patch.video_quality {
+                s.video_quality = match v.trim().to_ascii_lowercase().as_str() {
+                    "1080" | "1080p" => "1080",
+                    "720" | "720p" => "720",
+                    "480" | "480p" => "480",
+                    "360" | "360p" => "360",
+                    _ => "auto",
+                }
+                .into();
+            }
+            if let Some(v) = patch.danmaku_opacity {
+                s.danmaku_opacity = if v.is_finite() { v.clamp(0.3, 1.0) } else { 0.85 };
+            }
+            if let Some(v) = patch.danmaku_scale {
+                s.danmaku_scale = if v.is_finite() { v.clamp(0.7, 1.6) } else { 1.0 };
+            }
+            if let Some(v) = patch.danmaku_speed {
+                s.danmaku_speed = if v.is_finite() { v.clamp(0.5, 2.0) } else { 1.0 };
+            }
+            if let Some(v) = patch.danmaku_density {
+                s.danmaku_density = match v.trim().to_ascii_lowercase().as_str() {
+                    "sparse" => "sparse",
+                    "dense" => "dense",
+                    _ => "normal",
+                }
+                .into();
+            }
+            if let Some(v) = patch.danmaku_area {
+                s.danmaku_area = match v.trim().to_ascii_lowercase().as_str() {
+                    "half" => "half",
+                    _ => "full",
+                }
+                .into();
             }
             inner.clone()
         };
@@ -348,6 +382,12 @@ mod tests {
                 auto_rotate: Some(false),
                 danmaku: Some(false),
                 volume: Some(9.0),
+                video_quality: Some("1080P".into()),
+                danmaku_opacity: Some(0.1),
+                danmaku_scale: Some(9.0),
+                danmaku_speed: Some(0.1),
+                danmaku_density: Some("DENSE".into()),
+                danmaku_area: Some("HALF".into()),
             })
             .await;
         assert_eq!(s.sessdata, "abc123");
@@ -355,6 +395,26 @@ mod tests {
         assert!(!s.auto_rotate);
         assert!(!s.danmaku);
         assert_eq!(s.volume, 1.0);
+        assert_eq!(s.video_quality, "1080");
+        assert_eq!(s.danmaku_opacity, 0.3);
+        assert_eq!(s.danmaku_scale, 1.6);
+        assert_eq!(s.danmaku_speed, 0.5);
+        assert_eq!(s.danmaku_density, "dense");
+        assert_eq!(s.danmaku_area, "half");
+        // 非法枚举值回落到默认；NaN 不会破坏 JSON
+        let s = store
+            .patch_settings(SettingsPatch {
+                video_quality: Some("8k".into()),
+                danmaku_opacity: Some(f64::NAN),
+                danmaku_density: Some("ultra".into()),
+                danmaku_area: Some("left".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(s.video_quality, "auto");
+        assert_eq!(s.danmaku_opacity, 0.85);
+        assert_eq!(s.danmaku_density, "normal");
+        assert_eq!(s.danmaku_area, "full");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -31,7 +31,7 @@
 
 ### PublicSettings
 
-`sessdata_set: bool`、`sessdata_tail: string`（SESSDATA 末 6 位）、`stage_quality: "high" | "balanced" | "low"`、`auto_rotate: bool`、`danmaku: bool`、`volume: f64`（0–1）。
+`sessdata_set: bool`、`sessdata_tail: string`（SESSDATA 末 6 位）、`stage_quality: "high" | "balanced" | "low"`（3D 舞台渲染画质）、`auto_rotate: bool`、`danmaku: bool`、`volume: f64`（0–1）、`video_quality: "auto" | "1080" | "720" | "480" | "360"`（视频清晰度偏好）、`danmaku_opacity: f64`（0.3–1.0）、`danmaku_scale: f64`（0.7–1.6）、`danmaku_speed: f64`（0.5–2.0）、`danmaku_density: "sparse" | "normal" | "dense"`、`danmaku_area: "full" | "half"`（弹幕显示区域）。旧版 `state.json` 缺字段时自动用默认值补齐（`auto / 0.85 / 1.0 / 1.0 / normal / full`）。
 
 ### StateSnapshot
 
@@ -42,7 +42,7 @@
   "settings": PublicSettings,
   "account": { "logged_in": false, "uname": "", "mid": 0, "face": "", "level": 0 },
   "data_dir": "D:\\sgames\\bili-stage\\.runtime\\data",
-  "version": "1.1.1"
+  "version": "1.2.0"
 }
 ```
 
@@ -57,7 +57,7 @@
 | GET | `/api/feed` | `category`（默认 `popular`）、`refresh`（`true/false`，默认 false） | `FeedResponse` |
 | GET | `/api/search` | `q`（必填）、`page`（默认 1） | `SearchResponse` |
 | GET | `/api/video` | `bvid` | `VideoDetail` |
-| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid） | `PlayInfo`（UGC 稿件失败或为空时自动识别 PGC `ep_id` 并改走番剧接口，见 2.4） |
+| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid）、`quality`（可选：`auto/1080/720/480/360`，也接受 `1080p` 等写法）、`qn`（可选，直接指定 B 站 qn，优先于 `quality`） | `PlayInfo`（UGC 稿件失败或为空时自动识别 PGC `ep_id` 并改走番剧接口，见 2.4；非法 `quality` 返回 `400 不支持的清晰度`） |
 | GET | `/api/related` | `bvid` | `{ items: [VideoCard] }` |
 | GET | `/api/comments` | `aid` 或 `bvid`（二选一） | `CommentsResponse` |
 | GET | `/api/state` | — | `StateSnapshot` |
@@ -68,7 +68,7 @@
 | DELETE | `/api/history` | — | `StateSnapshot` |
 | DELETE | `/api/history/item` | `bvid` | `StateSnapshot` |
 | GET | `/api/img` | `u`（白名单图片 URL）、`w`（默认 640）、`h`（默认 360） | `image/jpeg` |
-| GET | `/api/media` | `u`（白名单视频 URL）、`b`（可选，备用 CDN 直链，`\|` 分隔且各自 URL 编码）、`bv` / `cid` / `seg`（可选，直链过期时用于重新解析）、请求头 `Range` 可选 | MP4 流（200 / 206） |
+| GET | `/api/media` | `u`（白名单视频 URL）、`b`（可选，备用 CDN 直链，`\|` 分隔且各自 URL 编码）、`bv` / `cid` / `seg`（可选，直链过期时用于重新解析）、`qn`（可选，重新解析时沿用同一清晰度，默认 80）、请求头 `Range` 可选 | MP4 流（200 / 206） |
 | GET | `/ws` | — | WebSocket 升级（见第 3 节） |
 | GET | 其他任意路径 | — | 前端静态资源（找不到回退 `index.html`） |
 
@@ -180,7 +180,9 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 ### 2.4 `GET /api/play` → `PlayInfo`
 
-`urls` 已重写为本地代理地址（`http://127.0.0.1:{port}/api/media?u=...&bv=...&seg=0&cid=...&b=...`），可直接交给 `<video>` 播放；`segments` 为每段时长（秒）。`b` 为同一分段的备用 CDN 直链（`|` 分隔、各自 URL 编码），仅供媒体代理内部容错使用。
+`urls` 已重写为本地代理地址（`http://127.0.0.1:{port}/api/media?u=...&bv=...&seg=0&qn=80&cid=...&b=...`），可直接交给 `<video>` 播放；`segments` 为每段时长（秒）。`b` 为同一分段的备用 CDN 直链（`|` 分隔、各自 URL 编码），仅供媒体代理内部容错使用。
+
+清晰度参数：`quality` 支持 `auto`（默认，qn=80 让 B 站返回当前可得最高档）、`1080`（qn=80）、`720`（qn=64）、`480`（qn=32）、`360`（qn=16）；也可直接传 `qn=16/32/64/80`。`PlayInfo.quality` 与 `quality_label` 始终是**上游实际下发**的档位（例如匿名完整 PGC 剧集选 1080 也会被 B 站降为 360P），`accept_quality / accept_description` 给出当前稿件可选的档位列表，供前端生成清晰度菜单。DASH 兜底流会按期望 `qn` 选择不超过它的最高 AVC 档位（没有时取最接近的高档），并同步更新 `quality` 与标签。
 
 解析顺序：
 
@@ -223,10 +225,22 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 - `POST /api/settings` 请求体（`SettingsPatch`，字段均可省略）：
 
 ```json
-{ "sessdata": "可选，传空字符串清除", "stage_quality": "high", "auto_rotate": true, "danmaku": true, "volume": 0.85 }
+{
+  "sessdata": "可选，传空字符串清除",
+  "stage_quality": "high",
+  "auto_rotate": true,
+  "danmaku": true,
+  "volume": 0.85,
+  "video_quality": "auto",
+  "danmaku_opacity": 0.85,
+  "danmaku_scale": 1.0,
+  "danmaku_speed": 1.0,
+  "danmaku_density": "normal",
+  "danmaku_area": "full"
+}
 ```
 
-  返回更新后的 `StateSnapshot`。`sessdata` 改变后会立即注入 B 站客户端。
+  返回更新后的 `StateSnapshot`。`sessdata` 改变后会立即注入 B 站客户端。新字段在存储层统一归一化/钳制：`video_quality` 只认 `auto/1080/720/480/360`（`1080p` 等写法归一，非法值回落 `auto`）；`danmaku_opacity` 钳制到 0.3–1.0、`danmaku_scale` 0.7–1.6、`danmaku_speed` 0.5–2.0（`NaN`/非有限值回落默认）；`danmaku_density` 只认 `sparse/normal/dense`（其余回落 `normal`）；`danmaku_area` 只认 `full/half`（其余回落 `full`）。
 
 - `POST /api/favorites`：`favorited=false` 表示取消收藏；`video.bvid` 为空时直接返回当前快照。
 - `POST /api/progress`：`progress` 小于 0.5 秒的记录由调用方过滤；服务端按 `bvid` 合并历史并更新 `watched_at`。
@@ -241,7 +255,7 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 ### 2.8 `GET /api/media`
 
 - 白名单域名校验（`u`、`b` 中每个地址都要通过，非白名单地址被忽略；全部非法时返回 `400 { "error": "不支持的媒体地址" }`）；把浏览器请求的 `Range` 原样发给上游，透传 `206 Partial Content` 与 `Content-Range / Content-Length / Accept-Ranges / Content-Type / ETag / Last-Modified`，流式转发不落盘。
-- 容错链：先试 `u`，失败再依次试 `b` 中的备用 CDN；全部失败且带 `bv` + `seg` 时调用后端重新解析播放地址（`bvid` + `cid` + 分段序号）再试一次；仍失败返回首个错误。后台上游请求使用独立的媒体客户端（连接超时 10s、空闲读取超时 30s、无总超时）并携带 `Accept-Encoding: identity`。
+- 容错链：先试 `u`，失败再依次试 `b` 中的备用 CDN；全部失败且带 `bv` + `seg` 时调用后端按同一 `qn`（缺省 80）重新解析播放地址（`bvid` + `cid` + 分段序号 + `qn`）再试一次；仍失败返回首个错误。后台上游请求使用独立的媒体客户端（连接超时 10s、空闲读取超时 30s、无总超时）并携带 `Accept-Encoding: identity`。
 - 上游未返回 `206` 时按 `200` 返回。`Cache-Control: no-store`。
 
 ---
@@ -260,7 +274,7 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 | `type` | 字段 | 说明 |
 | --- | --- | --- |
-| `settings` | `settings: { stage_quality?, auto_rotate?, danmaku? }` | 更新舞台画质/自动旋转/弹幕开关（字段可缺省，缺失字段保持不变） |
+| `settings` | `settings: { stage_quality?, auto_rotate?, danmaku?, video_quality?, danmaku_opacity?, danmaku_scale?, danmaku_speed?, danmaku_density?, danmaku_area? }` | 更新舞台渲染画质/自动旋转/视频清晰度/弹幕开关与弹幕外观设置（字段可缺省，缺失字段保持不变）；`video_quality` 变化且舞台正在放映厅时，舞台会按当前进度重载当前视频 |
 | `route` | `route: "explore"`, `category?: string` | 切回星轨画廊；`category` 为分区 id（缺省用当前分区） |
 | `open_video` | `bvid`, `video: VideoCard`, `resume?: number`, `autoplay?: bool` | 在放映厅打开视频；`resume` 为续播秒数，`autoplay` 默认 true |
 | `command` | `action: "toggle_play"` | 在放映厅内切换播放/暂停；若舞台停留在探索模式但有 `currentCard`，则以 `resume` 重新进入放映厅 |

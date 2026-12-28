@@ -1068,6 +1068,12 @@ impl BiliApp {
         let mut quality = self.pref_quality.clone();
         let mut auto_rotate = self.pref_auto_rotate;
         let mut danmaku = self.pref_danmaku;
+        let mut video_quality = self.pref_video_quality.clone();
+        let mut dm_opacity = self.pref_danmaku_opacity;
+        let mut dm_scale = self.pref_danmaku_scale;
+        let mut dm_speed = self.pref_danmaku_speed;
+        let mut dm_density = self.pref_danmaku_density.clone();
+        let mut dm_area = self.pref_danmaku_area.clone();
         let sess_set = self.sessdata_set;
         let sess_tail = self.sessdata_tail.clone();
         let stage_ready = self.stage_ready;
@@ -1079,7 +1085,7 @@ impl BiliApp {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
                     ui.text("设置").text_size(22.0).font_bold();
-                    ui.text("账号登录态、3D 舞台渲染偏好与本地数据目录")
+                    ui.text("账号登录态、3D 舞台渲染、视频清晰度与弹幕偏好、本地数据目录")
                         .text_size(12.0)
                         .muted();
                 });
@@ -1218,10 +1224,133 @@ impl BiliApp {
                             });
                         });
 
+                        // 播放与弹幕偏好
+                        ui.column().w_fill().gap(12).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
+                            ui.row().items_center().gap(8).children(|ui| {
+                                ui.text("播放与弹幕").text_size(16.5).font_bold();
+                                pill(ui, "即时生效", c(CYAN));
+                            });
+                            ui.text("清晰度偏好会同步到 3D 放映厅（顶部标签也可随时切换）；弹幕设置对放映厅弹幕层即时生效并持久化。")
+                                .text_size(11.5)
+                                .muted();
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("视频清晰度").text_size(14.0).font_semibold();
+                                    ui.text("自动由 B 站返回当前可得最高档；UGC 稿件 360P/720P 切换真实生效，完整 PGC 剧集匿名通常仅 360P。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                ui.segmented(&mut video_quality).children(|g| {
+                                    g.item("auto".to_string(), "自动");
+                                    g.item("1080".to_string(), "1080P");
+                                    g.item("720".to_string(), "720P");
+                                    g.item("480".to_string(), "480P");
+                                    g.item("360".to_string(), "360P");
+                                });
+                            });
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("弹幕开关").text_size(14.0).font_semibold();
+                                    ui.text("把热门评论做成漂浮在曲面巨幕前的弹幕层。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                ui.switch(&mut danmaku, "开启弹幕层");
+                            });
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("弹幕不透明度").text_size(14.0).font_semibold();
+                                    ui.text("避免弹幕过亮遮挡画面。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                let mut opq = format!("{dm_opacity:.2}");
+                                if ui.segmented(&mut opq).children(|g| {
+                                    g.item("0.50".to_string(), "50%");
+                                    g.item("0.70".to_string(), "70%");
+                                    g.item("0.85".to_string(), "85%");
+                                    g.item("1.00".to_string(), "100%");
+                                }) {
+                                    if let Ok(v) = opq.parse::<f64>() {
+                                        dm_opacity = v;
+                                    }
+                                }
+                            });
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("弹幕字号").text_size(14.0).font_semibold();
+                                    ui.text("小 / 中 / 大 / 特大四档。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                let mut sc = format!("{dm_scale:.2}");
+                                if ui.segmented(&mut sc).children(|g| {
+                                    g.item("0.80".to_string(), "小");
+                                    g.item("1.00".to_string(), "中");
+                                    g.item("1.25".to_string(), "大");
+                                    g.item("1.50".to_string(), "特大");
+                                }) {
+                                    if let Ok(v) = sc.parse::<f64>() {
+                                        dm_scale = v;
+                                    }
+                                }
+                            });
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("弹幕速度").text_size(14.0).font_semibold();
+                                    ui.text("控制弹幕从右向左滚动的快慢。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                let mut sp = format!("{dm_speed:.2}");
+                                if ui.segmented(&mut sp).children(|g| {
+                                    g.item("0.70".to_string(), "慢");
+                                    g.item("1.00".to_string(), "标准");
+                                    g.item("1.40".to_string(), "快");
+                                }) {
+                                    if let Ok(v) = sp.parse::<f64>() {
+                                        dm_speed = v;
+                                    }
+                                }
+                            });
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("弹幕密度").text_size(14.0).font_semibold();
+                                    ui.text("调整同屏弹幕数量与投放间隔。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                ui.segmented(&mut dm_density).children(|g| {
+                                    g.item("sparse".to_string(), "稀疏");
+                                    g.item("normal".to_string(), "标准");
+                                    g.item("dense".to_string(), "密集");
+                                });
+                            });
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("弹幕显示区域").text_size(14.0).font_semibold();
+                                    ui.text("全屏铺满弹幕层，或只显示在上半屏。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                ui.segmented(&mut dm_area).children(|g| {
+                                    g.item("full".to_string(), "全屏");
+                                    g.item("half".to_string(), "上半屏");
+                                });
+                            });
+                        });
+
                         // 关于
                         ui.column().w_fill().gap(8).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
                             ui.text("关于 BiliStage").text_size(16.5).font_bold();
-                            about_row(ui, "版本", "v1.1.1 · BiliStage 哔哩星幕");
+                            about_row(ui, "版本", "v1.2.0 · BiliStage 哔哩星幕");
                             about_row(
                                 ui,
                                 "技术栈",
@@ -1252,6 +1381,24 @@ impl BiliApp {
         if danmaku != self.pref_danmaku {
             patch.danmaku = Some(danmaku);
         }
+        if video_quality != self.pref_video_quality {
+            patch.video_quality = Some(video_quality);
+        }
+        if (dm_opacity - self.pref_danmaku_opacity).abs() > 1e-6 {
+            patch.danmaku_opacity = Some(dm_opacity);
+        }
+        if (dm_scale - self.pref_danmaku_scale).abs() > 1e-6 {
+            patch.danmaku_scale = Some(dm_scale);
+        }
+        if (dm_speed - self.pref_danmaku_speed).abs() > 1e-6 {
+            patch.danmaku_speed = Some(dm_speed);
+        }
+        if dm_density != self.pref_danmaku_density {
+            patch.danmaku_density = Some(dm_density);
+        }
+        if dm_area != self.pref_danmaku_area {
+            patch.danmaku_area = Some(dm_area);
+        }
         if save_login {
             self.save_login();
         }
@@ -1268,6 +1415,12 @@ impl BiliApp {
             || patch.stage_quality.is_some()
             || patch.auto_rotate.is_some()
             || patch.danmaku.is_some()
+            || patch.video_quality.is_some()
+            || patch.danmaku_opacity.is_some()
+            || patch.danmaku_scale.is_some()
+            || patch.danmaku_speed.is_some()
+            || patch.danmaku_density.is_some()
+            || patch.danmaku_area.is_some()
         {
             self.apply_settings(patch);
         }

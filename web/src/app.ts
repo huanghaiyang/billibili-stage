@@ -3,19 +3,24 @@ import { DanmakuController } from "./danmaku";
 import { CinemaScene } from "./three/CinemaScene";
 import { StageEngine } from "./three/engine";
 import { ExploreScene } from "./three/ExploreScene";
-import { CinemaOverlay, ExploreOverlay } from "./ui/overlay";
+import { CinemaOverlay, ExploreOverlay, type QualityMenuItem } from "./ui/overlay";
 import { StandaloneShell, type PlayerBarState, type ShellPage } from "./ui/shell";
 import {
   categoryBlurb,
   categoryLabel,
   isKnownCategory,
+  normalizeDanmakuSettings,
   normalizeQuality,
+  normalizeQualityPref,
+  qualitySlugForQn,
   setCategoryGroups,
   truncate,
   type AccountInfo,
+  type DanmakuSettings,
   type FeedResponse,
   type HistoryItem,
   type PlaybackState,
+  type PlayInfo,
   type PublicSettings,
   type SearchResponse,
   type SettingsPatch,
@@ -51,6 +56,12 @@ const DEFAULT_SETTINGS: PublicSettings = {
   auto_rotate: true,
   danmaku: true,
   volume: 0.85,
+  video_quality: "auto",
+  danmaku_opacity: 0.85,
+  danmaku_scale: 1.0,
+  danmaku_speed: 1.0,
+  danmaku_density: "normal",
+  danmaku_area: "full",
 };
 
 const DEFAULT_ACCOUNT: AccountInfo = { logged_in: false, uname: "", mid: 0, face: "", level: 0 };
@@ -83,7 +94,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.1.1";
+  private version = "1.2.0";
 
   // 播放状态
   private currentCard: VideoCard | null = null;
@@ -156,6 +167,8 @@ export class StageApp {
       onToggleMute: () => this.toggleMute(),
       onToggleCurve: () => this.toggleCurve(),
       onToggleDanmaku: () => this.toggleDanmaku(),
+      onSelectQuality: (value) => void this.changeVideoQuality(value),
+      onDanmakuSettings: (patch) => this.updateDanmakuSettings(patch),
       onToggleFavorite: () => void this.toggleFavoriteCurrent(),
       onImmersive: () => this.toggleImmersive(),
       onRetry: () => this.retryCurrent(),
@@ -316,13 +329,24 @@ export class StageApp {
     switch (msg.type) {
       case "settings": {
         const s = msg.settings || {};
+        const prevQuality = normalizeQualityPref(this.settings.video_quality);
         const next: PublicSettings = {
           ...this.settings,
           ...(typeof s.stage_quality === "string" ? { stage_quality: s.stage_quality } : {}),
           ...(typeof s.auto_rotate === "boolean" ? { auto_rotate: s.auto_rotate } : {}),
           ...(typeof s.danmaku === "boolean" ? { danmaku: s.danmaku } : {}),
+          ...(typeof s.video_quality === "string" ? { video_quality: normalizeQualityPref(s.video_quality) } : {}),
+          ...(typeof s.danmaku_opacity === "number" ? { danmaku_opacity: s.danmaku_opacity } : {}),
+          ...(typeof s.danmaku_scale === "number" ? { danmaku_scale: s.danmaku_scale } : {}),
+          ...(typeof s.danmaku_speed === "number" ? { danmaku_speed: s.danmaku_speed } : {}),
+          ...(typeof s.danmaku_density === "string" ? { danmaku_density: s.danmaku_density } : {}),
+          ...(typeof s.danmaku_area === "string" ? { danmaku_area: s.danmaku_area } : {}),
         };
         this.applyPublicSettings(next);
+        // 宿主（CPUI 原生设置页）改了视频清晰度：正在放映厅时按新清晰度重载当前视频
+        if (normalizeQualityPref(next.video_quality) !== prevQuality && this.mode === "cinema" && this.currentCard) {
+          this.reloadForQuality(normalizeQualityPref(next.video_quality), true);
+        }
         break;
       }
       case "route": {
@@ -401,12 +425,25 @@ export class StageApp {
     this.updateShell();
   }
 
+  private danmakuConfig(): DanmakuSettings {
+    return normalizeDanmakuSettings({
+      opacity: this.settings.danmaku_opacity,
+      scale: this.settings.danmaku_scale,
+      speed: this.settings.danmaku_speed,
+      density: this.settings.danmaku_density as DanmakuSettings["density"],
+      area: this.settings.danmaku_area as DanmakuSettings["area"],
+    });
+  }
+
   private applyPublicSettings(pub: PublicSettings) {
     this.settings = { ...this.settings, ...pub };
     this.engine.setQuality(normalizeQuality(this.settings.stage_quality));
     this.explore.setAutoRotate(this.settings.auto_rotate);
     this.danmaku.setEnabled(this.settings.danmaku);
+    const dm = this.danmakuConfig();
+    this.danmaku.configure(dm);
     this.cinemaOv.setDanmaku(this.settings.danmaku);
+    this.cinemaOv.setDanmakuSettings(dm);
     this.cinema.setVolume(this.settings.volume, false);
     this.refreshFavoriteUi();
   }
@@ -422,6 +459,21 @@ export class StageApp {
     if (patch.auto_rotate !== undefined) local.auto_rotate = patch.auto_rotate;
     if (patch.danmaku !== undefined) local.danmaku = patch.danmaku;
     if (patch.volume !== undefined) local.volume = patch.volume;
+    if (patch.video_quality !== undefined) local.video_quality = normalizeQualityPref(patch.video_quality);
+    const dmPatch: Partial<DanmakuSettings> = {};
+    if (patch.danmaku_opacity !== undefined) dmPatch.opacity = patch.danmaku_opacity;
+    if (patch.danmaku_scale !== undefined) dmPatch.scale = patch.danmaku_scale;
+    if (patch.danmaku_speed !== undefined) dmPatch.speed = patch.danmaku_speed;
+    if (patch.danmaku_density !== undefined) dmPatch.density = patch.danmaku_density as DanmakuSettings["density"];
+    if (patch.danmaku_area !== undefined) dmPatch.area = patch.danmaku_area as DanmakuSettings["area"];
+    if (Object.keys(dmPatch).length > 0) {
+      const dm = normalizeDanmakuSettings({ ...this.danmakuConfig(), ...dmPatch });
+      local.danmaku_opacity = dm.opacity;
+      local.danmaku_scale = dm.scale;
+      local.danmaku_speed = dm.speed;
+      local.danmaku_density = dm.density;
+      local.danmaku_area = dm.area;
+    }
     this.applyPublicSettings(local);
     try {
       const snap = await api.patchSettings(patch);
@@ -610,9 +662,10 @@ export class StageApp {
   private async enterCinema(
     card: VideoCard,
     resume: number,
-    opts: { autoplay?: boolean; fromHost?: boolean; sendRoute?: boolean },
+    opts: { autoplay?: boolean; fromHost?: boolean; sendRoute?: boolean; quality?: string },
   ) {
     const autoplay = opts.autoplay !== false;
+    const quality = normalizeQualityPref(opts.quality ?? this.settings.video_quality);
     this.closePanelInternal();
     this.openToken += 1;
     const token = this.openToken;
@@ -652,6 +705,7 @@ export class StageApp {
     this.cinemaOv.setVisible(true);
     this.cinemaOv.setVideo(card, this.isFavorite(card.bvid));
     this.cinemaOv.setQuality("解析中…");
+    this.cinemaOv.setQualityOptions([], quality);
     this.cinemaOv.setVolumeState(this.settings.volume, this.cinema.isMuted());
     this.cinema.clearMedia();
     this.cinema.setPoster(card.pic);
@@ -669,10 +723,11 @@ export class StageApp {
       if (this.lastPlayback && this.lastPlayback.bvid === merged.bvid) {
         this.lastPlayback = { ...this.lastPlayback, video: merged, duration: this.lastPlayback.duration || merged.duration };
       }
-      const playInfo = await api.play(card.bvid, detail.cid || merged.cid || undefined);
+      const playInfo = await api.play(card.bvid, detail.cid || merged.cid || undefined, quality);
       if (token !== this.openToken) return;
       this.cinemaOv.setQuality(playInfo.quality_label || "高清 720P");
-      this.cinemaOv.setLoading(true, "正在接入 720P 视频流…", "视频流经本地代理转发 · 正在预热曲面巨幕");
+      this.cinemaOv.setQualityOptions(this.buildQualityMenu(playInfo), quality);
+      this.cinemaOv.setLoading(true, "正在接入视频流…", "视频流经本地代理转发 · 正在预热曲面巨幕");
 
       api
         .comments({ aid: merged.aid || undefined, bvid: card.bvid })
@@ -698,6 +753,93 @@ export class StageApp {
       if (token !== this.openToken) return;
       this.handleOpenFailure(card.bvid, err instanceof Error ? err.message : "加载视频信息失败");
     }
+  }
+
+  /** 由 playurl 返回的可用档位生成清晰度菜单（auto + 当前稿件真实支持的 1080/720/480/360）。 */
+  private buildQualityMenu(playInfo: PlayInfo): QualityMenuItem[] {
+    const items: QualityMenuItem[] = [{ value: "auto", label: "自动（最高可得）" }];
+    const accept = Array.isArray(playInfo.accept_quality) ? playInfo.accept_quality : [];
+    const desc = Array.isArray(playInfo.accept_description) ? playInfo.accept_description : [];
+    const actualSlug = qualitySlugForQn(playInfo.quality);
+    const seen = new Set<string>(["auto"]);
+    const supported = new Set([80, 64, 32, 16]);
+    for (let i = 0; i < accept.length; i++) {
+      const qn = accept[i];
+      if (!supported.has(qn)) continue;
+      const slug = qualitySlugForQn(qn);
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      const text = (desc[i] || "").trim() || `${slug}P`;
+      items.push({ value: slug, label: text, current: slug === actualSlug });
+    }
+    // 极端情况下上游没返回 accept 列表：补全常见档位
+    if (items.length === 1) {
+      for (const [slug, label] of [
+        ["1080", "高清 1080P"],
+        ["720", "高清 720P"],
+        ["480", "清晰 480P"],
+        ["360", "流畅 360P"],
+      ] as const) {
+        items.push({ value: slug, label, current: slug === actualSlug });
+      }
+    } else if (actualSlug && !seen.has(actualSlug)) {
+      items.push({ value: actualSlug, label: `${actualSlug}P`, current: true });
+    }
+    return items;
+  }
+
+  /** 在放映厅内按新清晰度重载当前视频（保留播放进度与播放状态）。 */
+  private reloadForQuality(quality: string, fromHost: boolean) {
+    const card = this.currentCard;
+    if (!card || this.mode !== "cinema") return;
+    const wasPlaying = !!(this.lastPlayback?.playing && !this.lastPlayback?.ended && !this.lastPlayback?.error);
+    const time = this.cinema.getTime() || this.lastPlayback?.time || 0;
+    this.lastErrorNotified = "";
+    void this.enterCinema(card, time, { autoplay: wasPlaying, fromHost, sendRoute: false, quality });
+  }
+
+  /** 切换视频清晰度：保存偏好并立即按新清晰度重新解析播放地址。 */
+  private async changeVideoQuality(raw: string) {
+    const quality = normalizeQualityPref(raw);
+    if (quality === normalizeQualityPref(this.settings.video_quality)) return;
+    this.settings = { ...this.settings, video_quality: quality };
+    this.applyPublicSettings(this.settings);
+    if (!this.embed) {
+      const label = quality === "auto" ? "自动（最高可得）" : `${quality}P`;
+      this.showStageToast(`视频清晰度已切换为 ${label}`);
+    }
+    void api
+      .patchSettings({ video_quality: quality })
+      .then(() => {
+        if (this.shell && this.panel === "settings") this.shell.renderSettings(this.settingsPayload());
+      })
+      .catch(() => undefined);
+    this.reloadForQuality(quality, false);
+  }
+
+  /** 更新弹幕外观/节奏设置（不透明度、字号、速度、密度、显示区域），即时生效并持久化。 */
+  private updateDanmakuSettings(patch: Partial<DanmakuSettings>) {
+    const cfg = normalizeDanmakuSettings({ ...this.danmakuConfig(), ...patch });
+    this.settings = {
+      ...this.settings,
+      danmaku_opacity: cfg.opacity,
+      danmaku_scale: cfg.scale,
+      danmaku_speed: cfg.speed,
+      danmaku_density: cfg.density,
+      danmaku_area: cfg.area,
+    };
+    this.danmaku.configure(cfg);
+    this.cinemaOv.setDanmakuSettings(cfg);
+    if (this.shell && this.panel === "settings") this.shell.renderSettings(this.settingsPayload());
+    void api
+      .patchSettings({
+        danmaku_opacity: cfg.opacity,
+        danmaku_scale: cfg.scale,
+        danmaku_speed: cfg.speed,
+        danmaku_density: cfg.density,
+        danmaku_area: cfg.area,
+      })
+      .catch(() => undefined);
   }
 
   private handleOpenFailure(bvid: string, message: string) {
@@ -1389,7 +1531,9 @@ export class StageApp {
         this.toggleMute();
       } else if (e.key === "Escape") {
         e.preventDefault();
-        if (this.immersive) this.toggleImmersive();
+        if (this.cinemaOv.closeMenus()) {
+          /* 先关闭清晰度菜单 / 弹幕设置弹层 */
+        } else if (this.immersive) this.toggleImmersive();
         else this.backToExplore(true);
       }
     }

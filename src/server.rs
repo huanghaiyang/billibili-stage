@@ -175,6 +175,10 @@ async fn api_video(
 struct PlayQuery {
     bvid: String,
     cid: Option<u64>,
+    /// 清晰度偏好：auto / 1080 / 720 / 480 / 360（也接受 1080p 等写法）
+    quality: Option<String>,
+    /// 直接指定 B 站 qn（优先级高于 quality；16/32/64/80）
+    qn: Option<u32>,
 }
 
 async fn api_play(
@@ -184,7 +188,18 @@ async fn api_play(
     if q.bvid.trim().is_empty() {
         return Err(AppError::bad("缺少 bvid"));
     }
-    Ok(Json(b.playinfo(q.bvid.trim(), q.cid).await?))
+    let effective_qn = if let Some(qn) = q.qn {
+        if qn == 0 { 80 } else { qn.min(120) }
+    } else {
+        match q.quality.as_deref() {
+            None => 80,
+            Some(raw) => match crate::protocol::parse_quality_pref(raw) {
+                Some(v) => v,
+                None => return Err(AppError::bad("不支持的清晰度")),
+            },
+        }
+    };
+    Ok(Json(b.playinfo(q.bvid.trim(), q.cid, effective_qn).await?))
 }
 
 #[derive(Deserialize)]
@@ -311,6 +326,9 @@ struct MediaQuery {
     cid: Option<u64>,
     #[serde(default)]
     seg: Option<usize>,
+    /// 请求该直链时使用的清晰度 qn，刷新时沿用同一档位
+    #[serde(default)]
+    qn: Option<u32>,
 }
 
 /// 整理代理请求携带的候选直链（首选 + 备用 CDN），过滤非白名单地址并去重。
@@ -376,7 +394,11 @@ async fn api_media(
             let mut retry: Vec<String> = Vec::new();
             if let (Some(bv), Some(seg)) = (q.bv.as_deref(), q.seg) {
                 if !bv.is_empty() {
-                    if let Ok(fresh) = b.refresh_media_sources(bv, q.cid.unwrap_or(0), seg).await {
+                    let refresh_qn = q.qn.unwrap_or(80).clamp(16, 120);
+                    if let Ok(fresh) = b
+                        .refresh_media_sources(bv, q.cid.unwrap_or(0), seg, refresh_qn)
+                        .await
+                    {
                         for u in fresh {
                             if is_allowed_host(&u) && !candidates.contains(&u) && !retry.contains(&u) {
                                 retry.push(u);

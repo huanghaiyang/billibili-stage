@@ -72,9 +72,11 @@ export const api = {
   search: (q: string, page = 1) =>
     request<SearchResponse>(`/api/search?q=${encodeURIComponent(q)}&page=${page}`, undefined, 25000),
   video: (bvid: string) => request<VideoDetail>(`/api/video?bvid=${encodeURIComponent(bvid)}`, undefined, 18000),
-  play: (bvid: string, cid?: number) =>
+  play: (bvid: string, cid?: number, quality?: string) =>
     request<PlayInfo>(
-      `/api/play?bvid=${encodeURIComponent(bvid)}${cid ? `&cid=${cid}` : ""}`,
+      `/api/play?bvid=${encodeURIComponent(bvid)}${cid ? `&cid=${cid}` : ""}${
+        quality ? `&quality=${encodeURIComponent(quality)}` : ""
+      }`,
       undefined,
       25000,
     ),

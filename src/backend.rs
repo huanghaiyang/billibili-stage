@@ -263,7 +263,15 @@ impl Backend {
     }
 
     /// 获取播放信息，并把 B 站直链包装成本地代理地址，规避 Referer 校验与跨域限制。
-    pub async fn playinfo(&self, bvid: &str, cid: Option<u64>) -> Result<PlayInfo, BiliError> {
+    /// `qn` 为期望清晰度（16/32/64/80；0 视为 80 自动）。UGC 稿件切换 360P/720P 真实生效；
+    /// 完整 PGC 剧集匿名只能拿到 360P，返回的 `quality/quality_label` 始终是上游实际下发的档位。
+    pub async fn playinfo(
+        &self,
+        bvid: &str,
+        cid: Option<u64>,
+        qn: u32,
+    ) -> Result<PlayInfo, BiliError> {
+        let qn = if qn == 0 { 80 } else { qn };
         let cid = match cid {
             Some(c) if c != 0 => c,
             _ => {
@@ -271,14 +279,14 @@ impl Backend {
                 detail.cid
             }
         };
-        let mut info = self.bili.playurl(bvid, cid).await?;
+        let mut info = self.bili.playurl(bvid, cid, qn).await?;
         let base = self.base_url();
         let bv_enc = urlencoding::encode(bvid).into_owned();
         let mut wrapped = Vec::with_capacity(info.urls.len());
         for (i, raw) in info.urls.iter().enumerate() {
-            // 带上 bvid/cid/分段序号：直链过期（403/404）时 /api/media 可据此重新解析一次
+            // 带上 bvid/cid/分段序号/清晰度：直链过期（403/404）时 /api/media 可按同一清晰度重新解析一次
             let mut url = format!(
-                "{base}/api/media?u={}&bv={bv_enc}&seg={i}",
+                "{base}/api/media?u={}&bv={bv_enc}&seg={i}&qn={qn}",
                 urlencoding::encode(raw)
             );
             if cid != 0 {
@@ -307,13 +315,14 @@ impl Backend {
         bvid: &str,
         cid: u64,
         seg: usize,
+        qn: u32,
     ) -> Result<Vec<String>, BiliError> {
         let cid = if cid != 0 {
             cid
         } else {
             self.bili.view(bvid).await?.cid
         };
-        let info = self.bili.playurl(bvid, cid).await?;
+        let info = self.bili.playurl(bvid, cid, qn).await?;
         let idx = if seg < info.urls.len() { seg } else { 0 };
         let mut out = Vec::new();
         if let Some(u) = info.urls.get(idx) {

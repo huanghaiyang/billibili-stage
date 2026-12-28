@@ -437,12 +437,14 @@ impl BiliClient {
     ///   此时经 `view.redirect_url` 解析 `ep_id`，改走 `/pgc/player/web/playurl`（无 `fnval` 时返回带音轨的 MP4）。
     /// - 普通稿件若只下发 DASH/FLV（`durl` 为空），同样先退回不带 `fnval` 的 html5 单文件 MP4，最后才用 DASH 兜底。
     /// - 每段同时收集 `backup_url` 备用 CDN 地址，交给 `/api/media` 在首选 CDN 失败时重试。
-    pub async fn playurl(&self, bvid: &str, cid: u64) -> Result<PlayInfo, BiliError> {
+    /// - `qn` 为期望清晰度（16/32/64/80；0 视为 80 自动），B 站会按当前登录态返回实际可得的最高画质。
+    pub async fn playurl(&self, bvid: &str, cid: u64, qn: u32) -> Result<PlayInfo, BiliError> {
+        let qn = if qn == 0 { 80 } else { qn.min(120) };
         let _ = self.ensure_session().await;
         let cookie = self.cookie_header().await;
         let logged_in = !self.sessdata.read().await.is_empty();
 
-        let archive = self.archive_playurl(bvid, cid, &cookie, logged_in).await;
+        let archive = self.archive_playurl(bvid, cid, qn, &cookie, logged_in).await;
         if let Ok(info) = &archive {
             if !info.urls.is_empty() {
                 return Ok(info.clone());
@@ -451,7 +453,7 @@ impl BiliClient {
 
         // PGC 回退：view 接口的 redirect_url 指向 /bangumi/play/ep<id>
         let pgc_err = match self.ep_id_of(bvid, &cookie).await {
-            Some(ep_id) => match self.pgc_playurl(bvid, ep_id, cid, &cookie, logged_in).await {
+            Some(ep_id) => match self.pgc_playurl(bvid, ep_id, cid, qn, &cookie, logged_in).await {
                 Ok(info) if !info.urls.is_empty() => return Ok(info),
                 Ok(_) => None,
                 Err(e) => Some(e),
@@ -477,11 +479,12 @@ impl BiliClient {
         &self,
         bvid: &str,
         cid: u64,
+        qn: u32,
         cookie: &str,
         logged_in: bool,
     ) -> Result<PlayInfo, BiliError> {
         let url = format!(
-            "{API_BASE}/x/player/playurl?bvid={}&cid={cid}&qn=80&fnval=16&fnver=0&fourk=1&otype=json&platform=html5&high_quality=1",
+            "{API_BASE}/x/player/playurl?bvid={}&cid={cid}&qn={qn}&fnval=16&fnver=0&fourk=1&otype=json&platform=html5&high_quality=1",
             urlencoding::encode(bvid)
         );
         let v = self
@@ -500,12 +503,12 @@ impl BiliClient {
             return Ok(info);
         }
         // durl 为空（只下发 DASH / FLV）：退回不带 fnval 的 html5 单文件 MP4（带音轨）
-        if let Some(fallback) = self.archive_mp4_fallback(bvid, cid, cookie, logged_in).await {
+        if let Some(fallback) = self.archive_mp4_fallback(bvid, cid, qn, cookie, logged_in).await {
             return Ok(fallback);
         }
         // 最后兜底：取 fnval=16 结果里的 DASH 视频流（可能无声）
         let mut dash = info;
-        apply_dash_fallback(&mut dash, data, logged_in);
+        apply_dash_fallback(&mut dash, data, logged_in, qn);
         Ok(dash)
     }
 
@@ -513,11 +516,12 @@ impl BiliClient {
         &self,
         bvid: &str,
         cid: u64,
+        qn: u32,
         cookie: &str,
         logged_in: bool,
     ) -> Option<PlayInfo> {
         let url = format!(
-            "{API_BASE}/x/player/playurl?bvid={}&cid={cid}&qn=80&platform=html5&high_quality=1",
+            "{API_BASE}/x/player/playurl?bvid={}&cid={cid}&qn={qn}&platform=html5&high_quality=1",
             urlencoding::encode(bvid)
         );
         let v = self
@@ -553,6 +557,7 @@ impl BiliClient {
         bvid: &str,
         ep_id: u64,
         cid: u64,
+        qn: u32,
         cookie: &str,
         logged_in: bool,
     ) -> Result<PlayInfo, BiliError> {
@@ -563,7 +568,7 @@ impl BiliClient {
             String::new()
         };
 
-        let url = format!("{base}{cid_part}&qn=80&fnval=16&fnver=0&fourk=1&platform=html5&high_quality=1");
+        let url = format!("{base}{cid_part}&qn={qn}&fnval=16&fnver=0&fourk=1&platform=html5&high_quality=1");
         let v = self
             .get_json_with_cookie(&url, cookie, "https://www.bilibili.com/")
             .await?;
@@ -581,7 +586,7 @@ impl BiliClient {
         }
 
         // 部分剧集在 fnval=16 下只给 DASH/flv480；不带 fnval 的 html5 请求会返回带音轨的单文件 MP4（360P）
-        let url2 = format!("{base}{cid_part}&qn=80&platform=html5&high_quality=1");
+        let url2 = format!("{base}{cid_part}&qn={qn}&platform=html5&high_quality=1");
         if let Ok(v2) = self
             .get_json_with_cookie(&url2, cookie, "https://www.bilibili.com/")
             .await
@@ -596,7 +601,7 @@ impl BiliClient {
         }
 
         let mut dash = info;
-        apply_dash_fallback(&mut dash, result, logged_in);
+        apply_dash_fallback(&mut dash, result, logged_in, qn);
         Ok(dash)
     }
 
@@ -980,18 +985,7 @@ fn build_playinfo(bvid: &str, cid: u64, data: &Value, logged_in: bool) -> PlayIn
         }
     }
 
-    let mut quality_label = accept_description
-        .iter()
-        .zip(accept_quality.iter())
-        .find(|(_, q)| **q == quality)
-        .map(|(d, _)| d.clone())
-        .unwrap_or_else(|| match quality {
-            16 => "流畅 360P".into(),
-            32 => "清晰 480P".into(),
-            64 => "高清 720P".into(),
-            80 => "高清 1080P".into(),
-            _ => format!("画质 {quality}"),
-        });
+    let mut quality_label = quality_label_for(data, quality);
     if preview {
         quality_label.push_str(" · 试看");
     }
@@ -1013,9 +1007,35 @@ fn build_playinfo(bvid: &str, cid: u64, data: &Value, logged_in: bool) -> PlayIn
     }
 }
 
-/// `durl` 为空时的最后兜底：从 DASH 流里挑一条 H.264（AVC，浏览器兼容性最好）视频流，优先不高于 720P 的最高画质。
-/// 该回退流不含音轨，会在清晰度标签后标注「无声」。
-fn apply_dash_fallback(info: &mut PlayInfo, data: &Value, logged_in: bool) -> bool {
+/// 依据 playurl 返回的 `accept_quality / accept_description` 取某档清晰度的展示名；缺席时用常见档位兜底。
+fn quality_label_for(data: &Value, quality: u32) -> String {
+    let accept_quality = data["accept_quality"].as_array();
+    let accept_description = data["accept_description"].as_array();
+    if let (Some(qs), Some(ds)) = (accept_quality, accept_description) {
+        if let Some(label) = qs.iter().zip(ds.iter()).find_map(|(q, d)| {
+            (q.as_u64().map(|n| n as u32) == Some(quality))
+                .then(|| d.as_str().map(str::to_string))
+                .flatten()
+        }) {
+            return label;
+        }
+    }
+    match quality {
+        16 => "流畅 360P".into(),
+        32 => "清晰 480P".into(),
+        64 => "高清 720P".into(),
+        80 => "高清 1080P".into(),
+        112 => "高清 1080P+".into(),
+        116 => "高清 1080P60".into(),
+        120 => "超清 4K".into(),
+        _ => format!("画质 {quality}"),
+    }
+}
+
+/// `durl` 为空时的最后兜底：从 DASH 流里挑一条 H.264（AVC，浏览器兼容性最好）视频流。
+/// `prefer_qn` 为期望清晰度：优先不超过它的最高档，没有时再取最接近的高档；0 视为 80。
+/// 该回退流不含音轨，会在清晰度标签后标注「无声」，并把 `quality` 更新成实际选中的档位。
+fn apply_dash_fallback(info: &mut PlayInfo, data: &Value, logged_in: bool, prefer_qn: u32) -> bool {
     let Some(dash) = data.get("dash") else {
         return false;
     };
@@ -1060,14 +1080,15 @@ fn apply_dash_fallback(info: &mut PlayInfo, data: &Value, logged_in: bool) -> bo
     if candidates.is_empty() {
         return false;
     }
+    let cap = if prefer_qn >= 16 { prefer_qn } else { 80 };
     candidates.sort_by_key(|(id, _, _)| {
-        if *id <= 64 {
-            (0u8, 64 - *id)
+        if *id <= cap {
+            (0u8, cap - *id)
         } else {
-            (1u8, *id - 64)
+            (1u8, *id - cap)
         }
     });
-    let (_, url, backups) = candidates.remove(0);
+    let (chosen_id, url, backups) = candidates.remove(0);
     let dash_dur = dash["duration"].as_f64().unwrap_or(0.0);
     let duration = if dash_dur > 0.5 {
         dash_dur
@@ -1080,9 +1101,13 @@ fn apply_dash_fallback(info: &mut PlayInfo, data: &Value, logged_in: bool) -> bo
     info.duration = duration.round() as u32;
     info.format = "dash".into();
     info.logged_in = logged_in;
-    if !info.quality_label.contains("无声") {
-        info.quality_label.push_str(" · 无声");
+    info.quality = chosen_id;
+    let mut label = quality_label_for(data, chosen_id);
+    if is_preview_flag(data) {
+        label.push_str(" · 试看");
     }
+    label.push_str(" · 无声");
+    info.quality_label = label;
     true
 }
 
@@ -1468,6 +1493,8 @@ mod tests {
     fn dash_fallback_prefers_avc_up_to_720p() {
         let data = json!({
             "timelength": 21012,
+            "accept_quality": [80, 64, 32, 16],
+            "accept_description": ["高清 1080P", "高清 720P", "清晰 480P", "流畅 360P"],
             "dash": {
                 "duration": 21,
                 "video": [
@@ -1477,7 +1504,8 @@ mod tests {
                         "id": 64, "codecid": 7, "baseUrl": "https://cdn.example/avc64.m4s",
                         "backupUrl": ["https://cdn.example/avc64-b.m4s"]
                     },
-                    { "id": 32, "codecid": 7, "baseUrl": "https://cdn.example/avc32.m4s" }
+                    { "id": 32, "codecid": 7, "baseUrl": "https://cdn.example/avc32.m4s" },
+                    { "id": 16, "codecid": 7, "baseUrl": "https://cdn.example/avc16.m4s" }
                 ]
             }
         });
@@ -1487,16 +1515,24 @@ mod tests {
             quality_label: "清晰 480P".into(),
             ..Default::default()
         };
-        assert!(apply_dash_fallback(&mut info, &data, false));
+        // 自动（qn=80）：在不高于 720P 的 AVC 流里选最高档
+        assert!(apply_dash_fallback(&mut info, &data, false, 80));
         assert_eq!(info.urls, vec!["https://cdn.example/avc64.m4s"]);
         assert_eq!(info.backups, vec![vec!["https://cdn.example/avc64-b.m4s"]]);
         assert_eq!(info.segments, vec![21.0]);
         assert_eq!(info.duration, 21);
         assert_eq!(info.format, "dash");
-        assert_eq!(info.quality_label, "清晰 480P · 无声");
+        assert_eq!(info.quality, 64);
+        assert_eq!(info.quality_label, "高清 720P · 无声");
+        // 用户选 360P：优先取 360P 的 AVC 流，标签同步更新
+        let mut low = PlayInfo::default();
+        assert!(apply_dash_fallback(&mut low, &data, false, 16));
+        assert_eq!(low.urls, vec!["https://cdn.example/avc16.m4s"]);
+        assert_eq!(low.quality, 16);
+        assert_eq!(low.quality_label, "流畅 360P · 无声");
         // 没有 dash 字段时不改动
         let mut untouched = PlayInfo::default();
-        assert!(!apply_dash_fallback(&mut untouched, &json!({ "durl": [] }), false));
+        assert!(!apply_dash_fallback(&mut untouched, &json!({ "durl": [] }), false, 80));
         assert!(untouched.urls.is_empty());
     }
 

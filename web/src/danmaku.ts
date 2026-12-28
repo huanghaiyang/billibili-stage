@@ -1,4 +1,5 @@
-import type { CommentItem } from "./types";
+import type { CommentItem, DanmakuSettings } from "./types";
+import { normalizeDanmakuSettings } from "./types";
 import { clamp } from "./three/common";
 
 interface Seed {
@@ -39,9 +40,55 @@ export class DanmakuController {
   private lane = 0;
   private lanes = 9;
   private active = new Map<HTMLElement, number>();
+  private cfg: DanmakuSettings = normalizeDanmakuSettings({});
 
   constructor(layer: HTMLElement) {
     this.layer = layer;
+    this.applyCssVars();
+  }
+
+  /** 应用弹幕外观/节奏配置（不透明度、字号、速度、密度、显示区域），即时生效。 */
+  configure(next: Partial<DanmakuSettings>) {
+    const prev = this.cfg;
+    const merged = normalizeDanmakuSettings({ ...prev, ...next });
+    this.cfg = merged;
+    this.applyCssVars();
+    const layoutChanged =
+      prev.scale !== merged.scale ||
+      prev.speed !== merged.speed ||
+      prev.area !== merged.area ||
+      prev.density !== merged.density;
+    if (layoutChanged) {
+      this.clear();
+      this.lane = 0;
+      this.spawnTimer = Math.min(this.spawnTimer, 0.2);
+    }
+    if (prev.density !== merged.density) {
+      const cap = this.maxActive();
+      while (this.active.size > cap) {
+        const first = this.active.keys().next().value as HTMLElement | undefined;
+        if (!first) break;
+        first.remove();
+        this.active.delete(first);
+      }
+    }
+  }
+
+  getConfig(): DanmakuSettings {
+    return { ...this.cfg };
+  }
+
+  private applyCssVars() {
+    this.layer.style.setProperty("--dm-opacity", String(this.cfg.opacity));
+    this.layer.classList.toggle("half-area", this.cfg.area === "half");
+  }
+
+  private maxActive(): number {
+    return this.cfg.density === "sparse" ? 16 : this.cfg.density === "dense" ? 40 : 28;
+  }
+
+  private baseInterval(): number {
+    return this.cfg.density === "sparse" ? 0.68 : this.cfg.density === "dense" ? 0.26 : 0.44;
   }
 
   setEnabled(on: boolean) {
@@ -100,7 +147,7 @@ export class DanmakuController {
     this.spawnTimer -= dt;
     if (this.spawnTimer > 0) return;
     this.spawn();
-    this.spawnTimer = 0.44 + Math.random() * 0.42;
+    this.spawnTimer = this.baseInterval() + Math.random() * this.baseInterval() * 0.9;
   }
 
   private spawn() {
@@ -115,17 +162,20 @@ export class DanmakuController {
     el.style.color = seed.color;
     const w = this.layer.clientWidth || window.innerWidth;
     this.layer.style.setProperty("--layer-w", `${w}px`);
-    const scale = clamp(w / 1120, 0.8, 1.14);
-    el.style.fontSize = `${((17 + Math.random() * 3.2) * scale).toFixed(1)}px`;
-    const laneH = 100 / this.lanes;
+    const baseScale = clamp(w / 1120, 0.8, 1.14);
+    el.style.fontSize = `${((17 + Math.random() * 3.2) * baseScale * this.cfg.scale).toFixed(1)}px`;
+    // 显示区域：full 占满弹幕层 9 条泳道；half 只占上半屏 5 条泳道
+    const lanes = this.cfg.area === "half" ? 5 : 9;
+    this.lanes = lanes;
+    const laneH = (this.cfg.area === "half" ? 50 : 100) / lanes;
     // 固定按泳道轮流投放，避免同一泳道内追尾重叠
-    const lane = this.lane % this.lanes;
-    this.lane = (this.lane + 1) % this.lanes;
+    const lane = this.lane % lanes;
+    this.lane = (this.lane + 1) % lanes;
     el.style.top = `${(lane * laneH + laneH * 0.18).toFixed(2)}%`;
     this.layer.appendChild(el);
     const itemW = el.offsetWidth || 160;
-    // 同一速度（只保留极小扰动），后来的弹幕不会追上前一条
-    const speed = w * (0.116 + Math.random() * 0.004);
+    // 同一速度（只保留极小扰动），后来的弹幕不会追上前一条；速度倍率越大滚动越快
+    const speed = w * (0.116 + Math.random() * 0.004) * this.cfg.speed;
     const duration = (w + itemW) / speed;
     el.style.animationDuration = `${duration.toFixed(2)}s`;
     const expire = performance.now() + duration * 1000 + 600;
@@ -139,12 +189,12 @@ export class DanmakuController {
       { once: true },
     );
     // 控制同屏数量，避免 DOM 无限增长
-    if (this.active.size > 34) {
+    const cap = this.maxActive();
+    while (this.active.size > cap) {
       const first = this.active.keys().next().value as HTMLElement | undefined;
-      if (first) {
-        first.remove();
-        this.active.delete(first);
-      }
+      if (!first) break;
+      first.remove();
+      this.active.delete(first);
     }
   }
 }

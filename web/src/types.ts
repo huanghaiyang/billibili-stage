@@ -108,6 +108,72 @@ export interface PublicSettings {
   auto_rotate: boolean;
   danmaku: boolean;
   volume: number;
+  video_quality: string;
+  danmaku_opacity: number;
+  danmaku_scale: number;
+  danmaku_speed: number;
+  danmaku_density: string;
+  danmaku_area: string;
+}
+
+/** 视频清晰度偏好（与 Rust 端 parse_quality_pref 对应；auto 由 B 站返回当前可得的最高档）。 */
+export const VIDEO_QUALITIES = ["auto", "1080", "720", "480", "360"] as const;
+export type VideoQualityPref = (typeof VIDEO_QUALITIES)[number];
+
+export function normalizeQualityPref(raw: string | undefined | null): VideoQualityPref {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "1080" || v === "1080p") return "1080";
+  if (v === "720" || v === "720p") return "720";
+  if (v === "480" || v === "480p") return "480";
+  if (v === "360" || v === "360p") return "360";
+  return "auto";
+}
+
+/** B 站 qn 档位 → 偏好 slug */
+export function qualitySlugForQn(qn: number): VideoQualityPref | null {
+  if (qn === 80 || qn === 112 || qn === 116 || qn === 120) return "1080";
+  if (qn === 64) return "720";
+  if (qn === 32) return "480";
+  if (qn === 16) return "360";
+  return null;
+}
+
+export type DanmakuDensity = "sparse" | "normal" | "dense";
+export type DanmakuArea = "full" | "half";
+
+export interface DanmakuSettings {
+  opacity: number;
+  scale: number;
+  speed: number;
+  density: DanmakuDensity;
+  area: DanmakuArea;
+}
+
+export const DANMAKU_OPACITY_OPTIONS = [0.5, 0.7, 0.85, 1.0] as const;
+export const DANMAKU_SCALE_OPTIONS = [0.8, 1.0, 1.25, 1.5] as const;
+export const DANMAKU_SPEED_OPTIONS = [0.7, 1.0, 1.4] as const;
+export const DANMAKU_DENSITY_OPTIONS: { value: DanmakuDensity; label: string }[] = [
+  { value: "sparse", label: "稀疏" },
+  { value: "normal", label: "标准" },
+  { value: "dense", label: "密集" },
+];
+export const DANMAKU_AREA_OPTIONS: { value: DanmakuArea; label: string }[] = [
+  { value: "full", label: "全屏" },
+  { value: "half", label: "上半屏" },
+];
+
+export function normalizeDanmakuSettings(s: Partial<DanmakuSettings>): DanmakuSettings {
+  const num = (v: unknown, min: number, max: number, def: number) => {
+    const n = typeof v === "number" ? v : Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+  };
+  return {
+    opacity: num(s.opacity, 0.3, 1.0, 0.85),
+    scale: num(s.scale, 0.7, 1.6, 1.0),
+    speed: num(s.speed, 0.5, 2.0, 1.0),
+    density: s.density === "sparse" || s.density === "dense" ? s.density : "normal",
+    area: s.area === "half" ? "half" : "full",
+  };
 }
 
 export interface HistoryItem {
@@ -132,6 +198,12 @@ export interface SettingsPatch {
   auto_rotate?: boolean;
   danmaku?: boolean;
   volume?: number;
+  video_quality?: string;
+  danmaku_opacity?: number;
+  danmaku_scale?: number;
+  danmaku_speed?: number;
+  danmaku_density?: string;
+  danmaku_area?: string;
 }
 
 export interface SubCategory {

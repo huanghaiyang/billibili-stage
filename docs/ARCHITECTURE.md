@@ -99,7 +99,7 @@ BiliApp（app.rs）
 | 搜索 | `/x/web-interface/wbi/search/type?search_type=video&keyword=&page=&page_size=20` | WBI 签名 + `buvid3/buvid4` Cookie；标题中的 `<em class="keyword">` 由 `util::strip_html` 清理 |
 | 详情 / 分 P | `/x/web-interface/view?bvid=` | 提取 cid、pages、简介、UP、统计 |
 | 播放地址 | `/x/player/playurl?bvid=&cid=&qn=80&fnval=16&fnver=0&fourk=1&otype=json&platform=html5&high_quality=1` | 匿名返回单文件 MP4（`durl[0]`），最多 3 段；同时收集 `backup_url` 备用 CDN；失败/为空时去掉 `fnval` 重试 360P 单文件，仍只有 DASH 时退回单条 AVC 视频流（标注 ` · 无声`） |
-| PGC 播放地址 | `/pgc/player/web/playurl?ep_id=&cid=&qn=80&fnval=16&fnver=0&fourk=1&platform=html5&high_quality=1` | 番剧 / 国创 / 电影 / 电视剧 / 纪录片等 PGC 稿件在 `/x/player/playurl` 返回 `-404` 或为空时，先从 `/x/web-interface/view` 的 `data.redirect_url` 解析 `ep_id`，再走此接口（`fnval=16` → 无 `fnval` 360P 单文件 → DASH 兜底）；`is_preview=1` 时按试看片段计算时长并在清晰度标签追加 ` · 试看` |
+| PGC 播放地址 | `/pgc/player/web/playurl?ep_id=&cid=&qn=<qn>&fnval=16&fnver=0&fourk=1&platform=html5&high_quality=1` | 番剧 / 国创 / 电影 / 电视剧 / 纪录片等 PGC 稿件在 `/x/player/playurl` 返回 `-404` 或为空时，先从 `/x/web-interface/view` 的 `data.redirect_url` 解析 `ep_id`，再走此接口（`fnval=16` → 无 `fnval` 单文件 → DASH 兜底）；`qn` 来自 `quality` 偏好（auto/1080→80、720→64、480→32、360→16）；`is_preview=1` 时按试看片段计算时长并在清晰度标签追加 ` · 试看`；DASH 兜底按期望 `qn` 选择 AVC 档位并同步 `quality/quality_label` |
 | 相关推荐 | `/x/web-interface/archive/related?bvid=` | 用于队列/相关推荐 |
 | 评论 | `/x/v2/reply?type=1&oid=<aid>&sort=2&ps=40` | 取热门评论供 3D 弹幕层 |
 | 标签 | `/x/tag/archive/tags?bvid=` | 详情标签 |
@@ -166,11 +166,11 @@ BiliApp（app.rs）
   - **色彩线性化**：`videoTexture.colorSpace = THREE.NoColorSpace`，在片元着色器里 `pow(tex.rgb, vec3(2.2))` 手动转线性，避免 VideoTexture 被二次 sRGB 编码导致的画面发白（Washout）。
 - 影院环境：背景暗场渐变、两侧荧光幕布/光墙、从上方射向屏幕的投影光束（`AdditiveBlending`）、漂浮尘埃粒子、地面网格倒影；Bloom 强度/半径/阈值按探索与放映厅分别调校。
 - 视频播放：`HTMLVideoElement`（`crossOrigin = "anonymous"`，`playsInline`），音源走本地 `/api/media` 代理；`play()` 处理浏览器自动播放策略；`timeupdate / ended / error / waiting` 事件驱动进度上报、自动连播、错误提示；`seekBy / setVolume / toggleMute / setCurve` 与快捷键一一对应。
-- 弹幕：`DanmakuController` 将热门评论按 9 条固定泳道轮流投放；统一滚动速度 `w * (0.116 + rand * 0.004)` 防追尾；字号 `(17 + rand * 3.2) * clamp(w / 1120, 0.8, 1.14)`；同泳道间隔 `0.44 + rand * 0.42` 秒；DOM 元素绝对定位在舞台叠加层中，由 rAF 推进 `translateX`。
+- 弹幕：`DanmakuController` 将热门评论按固定泳道轮流投放；统一基础滚动速度 `w * (0.116 + rand * 0.004)` 防追尾并乘以 `speed` 倍率；字号 `(17 + rand * 3.2) * clamp(w / 1120, 0.8, 1.14) * scale`；密度映射投放间隔（稀疏 `0.68` / 标准 `0.44` / 密集 `0.26` 秒基准）与同屏上限（16 / 28 / 40）；显示区域 `full` 为 9 条泳道、`half` 为上半屏 5 条泳道；不透明度通过弹幕层 CSS 变量 `--dm-opacity` 即时生效；DOM 元素绝对定位在舞台叠加层中，由 rAF 推进 `translateX`。`configure(settings)` 在字号/速度/密度/区域变化时清空旧弹幕并按新配置重新投放。
 
 ### 7.5 叠加层与独立外壳
 
-- `ui/overlay.ts`：探索模式左上角分区徽标、提示条、底部信息卡（序号、标题、UP、数据、进「进入 3D 放映厅」、「换一批」、左右箭头、分页点）；放映厅右上角返回、收藏、沉浸按钮，左上角标题与清晰度，底部玻璃控制条（播放/时间/进度/音量/曲屏/弹幕）。当 `rcmd_reason` 与分区名相同时不重复显示标签。
+- `ui/overlay.ts`：探索模式左上角分区徽标、提示条、底部信息卡（序号、标题、UP、数据、进「进入 3D 放映厅」、「换一批」、左右箭头、分页点）；放映厅右上角返回、收藏、沉浸按钮，左上角标题与可点击清晰度下拉菜单（自动 + 当前稿件 `accept_quality` 映射出的 1080/720/480/360，标注「当前实际」），底部玻璃控制条（播放/时间/进度/音量/曲屏/弹幕开关/弹幕设置齿轮），以及底部弹出的弹幕设置面板（开关、不透明度、字号、速度、密度、显示区域）。点击菜单/面板外部或按 `Esc` 关闭；当 `rcmd_reason` 与分区名相同时不重复显示标签。
 - `ui/shell.ts`：独立网页版专用 DOM 外壳（侧栏导航 + 顶栏搜索/刷新/沉浸 + 播放条 + 搜索/收藏/历史/设置面板），与 CPUI 原生壳的页面结构一一对应；侧栏分区树在启动时由 `loadCategories()` 拉取 `GET /api/categories` 后动态渲染（`setCategories()`），主分区行 = 选中按钮 + 独立展开/收起 chevron，展开后的二级分区缩进渲染在 `.sh-subs` 中；`syncSidebar()` 只同步高亮与展开状态、不重建 DOM，`updateChrome()` 会自动展开当前分类所在分组。读取失败时退回 `types.ts` 的内置 23 项兜底分组。`StageApp` 在独立模式下把阶段事件（播放状态、收藏变化、历史刷新、toast）同步给它。
 - `styles.css`：约 2500 行，深色星空玻璃拟态设计系统，CSS 变量 `--pink #FB7299`、`--cyan #22D3EE`、`--violet #A855F7`；新增 `.sh-zone*` / `.sh-subs` / `.sh-sub*` 分区树样式；响应式适配窄屏。
 
@@ -185,7 +185,7 @@ BiliApp（app.rs）
   - **探索 / 放映厅**：中间是「舞台占位页」（当 WebView2 舞台未连接或启动中时显示提示 + 重试 / 浏览器打开按钮）；舞台在线时 WebView2 子窗口正好覆盖这一块。
   - **搜索**：关键词、分页、总数、结果卡片列表、空态/加载态；支持「3D 播放」。
   - **收藏 / 历史**：卡片列表、进度条、继续播放、单项删除、两步确认清空；历史最多 60 条。
-  - **设置**：SESSDATA 输入/保存/清除（只显示尾号）、画质分段（极致/均衡/省电）、自动环绕星轨开关、3D 放映厅弹幕开关、重载 3D 舞台、在浏览器打开 3D 网页版、关于（版本、数据目录）。
+  - **设置**：SESSDATA 输入/保存/清除（只显示尾号）、3D 舞台（渲染画质分段 极致/均衡/省电、自动环绕星轨开关、重载 3D 舞台、在浏览器打开 3D 网页版）、播放与弹幕（视频清晰度 自动/1080P/720P/480P/360P、弹幕开关、不透明度、字号、速度、密度、显示区域，均为 CPUI 分段/开关控件，变更后经 `POST /api/settings` 持久化并由 `settings` 消息即时同步到舞台）、关于（版本 v1.2.0、数据目录）。
 - 舞台消息处理（`app.rs::handle_stage_event`）：
   - `stage_ready`：标记在线，推送设置与当前路由/视频；
   - `stage_route`：舞台用户点了「进入 3D 放映厅 / 返回星轨画廊」，CPUI 同步路由、标题、队列；
@@ -203,7 +203,7 @@ BiliApp（app.rs）
 | --- | --- | --- | --- |
 | 收藏 | CPUI 收藏按钮 / 舞台 ♥ / 网页版面板 | `POST /api/favorites` → `state.json` | CPUI 侧栏计数与收藏页、舞台 ♥ 状态、独立网页版面板 |
 | 观看历史与进度 | 舞台播放时周期上报 + 暂停/切换/结束时的 `progress` | `POST /api/progress` → `state.json` | CPUI 历史页、网页版历史面板 |
-| 设置（SESSDATA/画质/自动旋转/弹幕/音量） | CPUI 设置页 / 网页版设置面板 / 舞台音量滑块 | `POST /api/settings` → `state.json` | 启动时回灌 CPUI 与舞台（`settings` 消息） |
+| 设置（SESSDATA / 舞台渲染画质 / 自动旋转 / 视频清晰度 / 弹幕开关、不透明度、字号、速度、密度、显示区域 / 音量） | CPUI 设置页 / 网页版设置面板 / 放映厅清晰度菜单与弹幕设置面板 / 舞台音量滑块 | `POST /api/settings` → `state.json` | 启动时回灌 CPUI 与舞台（`settings` 消息；`video_quality` 变化且舞台在放映厅时按当前进度重载视频） |
 | 舞台在线状态 | `/ws` 连接数边界 | 内存 | CPUI 顶栏/侧栏状态、沉浸按钮显隐 |
 
 - **谁持久化什么**：舞台侧的收藏切换由舞台自己 `POST /api/favorites` 后发 `favorite_changed`，CPUI 只同步 UI；CPUI 侧点 ♥ 则由 CPUI 写后端并发 `command set_favorite` 给舞台。
@@ -227,7 +227,7 @@ BiliApp（app.rs）
 
 ## 11. 测试与验证方式
 
-- **Rust 单元测试**（`cargo test --lib`，26 项）：协议分区唯一性/覆盖度（23 个主入口 + 128 个二级分区、主分区与 `sub-<tid>` 双向可解析）、SESSDATA 脱敏、WBI 参数编码（保留 `-._~`、中文 URL 编码、参数排序）、北京时间日期换算与 `newlist_rank` 卡片解析、父分区卡片按 `tname` 过滤（含改名别名）、URL 白名单/规范化、`util` 格式化与 HTML 清理、`store` 持久化/历史裁剪/设置更新、`Hub` 连接边界与广播等。
+- **Rust 单元测试**（`cargo test --lib`，30 项）：协议分区唯一性/覆盖度（23 个主入口 + 128 个二级分区、主分区与 `sub-<tid>` 双向可解析）、SESSDATA 脱敏、清晰度预设与 qn 双向映射、旧版 state.json 新设置字段默认值、WBI 参数编码（保留 `-._~`、中文 URL 编码、参数排序）、北京时间日期换算与 `newlist_rank` 卡片解析、父分区卡片按 `tname` 过滤（含改名别名）、PGC ep_id 解析与试看/备用源/DASH 按期望清晰度回退、URL 白名单/规范化、`util` 格式化与 HTML 清理、`store` 持久化/历史裁剪/设置归一化与钳制、`Hub` 连接边界与广播等。
 - **前端类型检查**：`npm run build` 内含 `tsc --noEmit`（由 `package.json` 的 build 脚本执行）与 Vite 产物压缩。
 - **实机联调**：
   - WebView2 通过 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9229` 暴露 CDP，可读取 `window.__BILISTAGE__` 状态、截图、验证 GPU 渲染器、播放时间推进与错误为空；

@@ -4,6 +4,11 @@ import {
   categoryGroupOf,
   categoryGroups,
   categoryIconKey,
+  DANMAKU_AREA_OPTIONS,
+  DANMAKU_DENSITY_OPTIONS,
+  DANMAKU_OPACITY_OPTIONS,
+  DANMAKU_SCALE_OPTIONS,
+  DANMAKU_SPEED_OPTIONS,
   escapeHtml,
   formatCount,
   formatDate,
@@ -691,7 +696,7 @@ export class StandaloneShell {
       ? `当前已保存 SESSDATA（尾号 ••••${escapeHtml(settings.sessdata_tail)}），随时可以替换或清除。`
       : "当前未保存 SESSDATA。获取方式：浏览器登录 bilibili.com → 开发者工具 → Application → Cookies → 复制 SESSDATA。拖到下方可解锁登录态画质。";
     const html = `
-      ${this.panelHead("设置", "账号登录态、3D 舞台渲染偏好与本地数据目录")}
+      ${this.panelHead("设置", "账号登录态、3D 舞台渲染、视频清晰度与弹幕偏好、本地数据目录")}
       <div class="set-grid">
         <section class="set-card">
           <div class="set-card-head"><h3>账号与登录态</h3>${account.logged_in ? `<span class="pill ok">已登录 · Lv.${account.level}</span>` : `<span class="pill warn">匿名访问</span>`}</div>
@@ -719,18 +724,91 @@ export class StandaloneShell {
             <button class="switch ${settings.auto_rotate ? "on" : ""}" data-act="toggle" data-key="auto_rotate" data-value="${settings.auto_rotate ? "false" : "true"}" aria-label="自动环绕星轨"><span class="knob"></span></button>
           </div>
           <div class="set-row">
-            <div><b>3D 放映厅弹幕</b><span>把热门评论做成漂浮在曲面巨幕前的弹幕层。</span></div>
-            <button class="switch ${settings.danmaku ? "on" : ""}" data-act="toggle" data-key="danmaku" data-value="${settings.danmaku ? "false" : "true"}" aria-label="3D 放映厅弹幕"><span class="knob"></span></button>
-          </div>
-          <div class="set-row">
             <div><b>默认音量</b><span>放映厅内也可用音量条或 ↑ ↓ 调整。</span></div>
             <span class="pill">${Math.round(settings.volume * 100)}%</span>
           </div>
         </section>
 
+        <section class="set-card wide">
+          <div class="set-card-head"><h3>播放与弹幕</h3><span class="pill ok">即时生效</span></div>
+          <div class="set-row">
+            <div><b>视频清晰度</b><span>放映厅顶部标签也可随时切换；自动由 B 站返回当前可得的最高档，完整 PGC 剧集匿名通常仅 360P。</span></div>
+            <div class="seg">${(
+              [
+                ["auto", "自动"],
+                ["1080", "1080P"],
+                ["720", "720P"],
+                ["480", "480P"],
+                ["360", "360P"],
+              ] as const
+            )
+              .map(
+                ([v, label]) =>
+                  `<button class="seg-btn ${settings.video_quality === v ? "active" : ""}" data-act="set-pref" data-key="video_quality" data-type="string" data-value="${v}">${label}</button>`,
+              )
+              .join("")}</div>
+          </div>
+          <div class="set-row">
+            <div><b>3D 放映厅弹幕</b><span>把热门评论做成漂浮在曲面巨幕前的弹幕层（放映厅内按 D 快速开关）。</span></div>
+            <button class="switch ${settings.danmaku ? "on" : ""}" data-act="toggle" data-key="danmaku" data-value="${settings.danmaku ? "false" : "true"}" aria-label="3D 放映厅弹幕"><span class="knob"></span></button>
+          </div>
+          <div class="set-row">
+            <div><b>弹幕不透明度</b><span>弹幕文字的不透明程度，避免过亮遮挡画面。</span></div>
+            <div class="seg">${DANMAKU_OPACITY_OPTIONS.map(
+              (v) =>
+                `<button class="seg-btn ${Math.abs(settings.danmaku_opacity - v) < 0.03 ? "active" : ""}" data-act="set-pref" data-key="danmaku_opacity" data-type="number" data-value="${v}">${Math.round(v * 100)}%</button>`,
+            ).join("")}</div>
+          </div>
+          <div class="set-row">
+            <div><b>弹幕字号</b><span>控制弹幕文字大小，小 / 中 / 大 / 特大。</span></div>
+            <div class="seg">${(
+              [
+                [0.8, "小"],
+                [1.0, "中"],
+                [1.25, "大"],
+                [1.5, "特大"],
+              ] as const
+            )
+              .map(
+                ([v, label]) =>
+                  `<button class="seg-btn ${Math.abs(settings.danmaku_scale - v) < 0.03 ? "active" : ""}" data-act="set-pref" data-key="danmaku_scale" data-type="number" data-value="${v}">${label}</button>`,
+              )
+              .join("")}</div>
+          </div>
+          <div class="set-row">
+            <div><b>弹幕速度</b><span>控制弹幕从右向左滚动的快慢。</span></div>
+            <div class="seg">${(
+              [
+                [0.7, "慢"],
+                [1.0, "标准"],
+                [1.4, "快"],
+              ] as const
+            )
+              .map(
+                ([v, label]) =>
+                  `<button class="seg-btn ${Math.abs(settings.danmaku_speed - v) < 0.03 ? "active" : ""}" data-act="set-pref" data-key="danmaku_speed" data-type="number" data-value="${v}">${label}</button>`,
+              )
+              .join("")}</div>
+          </div>
+          <div class="set-row">
+            <div><b>弹幕密度</b><span>稀疏 / 标准 / 密集，调整同屏弹幕数量与投放间隔。</span></div>
+            <div class="seg">${DANMAKU_DENSITY_OPTIONS.map(
+              (o) =>
+                `<button class="seg-btn ${settings.danmaku_density === o.value ? "active" : ""}" data-act="set-pref" data-key="danmaku_density" data-type="string" data-value="${o.value}">${escapeHtml(o.label)}</button>`,
+            ).join("")}</div>
+          </div>
+          <div class="set-row">
+            <div><b>弹幕显示区域</b><span>全屏铺满弹幕层，或只显示在上半屏。</span></div>
+            <div class="seg">${DANMAKU_AREA_OPTIONS.map(
+              (o) =>
+                `<button class="seg-btn ${settings.danmaku_area === o.value ? "active" : ""}" data-act="set-pref" data-key="danmaku_area" data-type="string" data-value="${o.value}">${escapeHtml(o.label)}</button>`,
+            ).join("")}</div>
+          </div>
+        </section>
+
         <section class="set-card">
           <div class="set-card-head"><h3>关于 BiliStage</h3></div>
-          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.1.1")} · BiliStage 哔哩星幕</b></div>
+          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.2.0")} · BiliStage 哔哩星幕</b></div>
           <div class="about-row"><span>技术栈</span><b>Rust 2024 · CPUI 0.4.3（原生壳）· Vite 8 · Three.js r188 · WebView2</b></div>
           <div class="about-row"><span>独立网页版</span><b>由同一个 Rust 本地服务托管，浏览器里同样可以体验完整的 3D 星轨画廊与曲面放映厅。</b></div>
           <div class="about-row"><span>数据目录</span><b class="mono">${escapeHtml(dataDir || "—")}</b></div>
@@ -818,6 +896,18 @@ export class StandaloneShell {
         const value = el.dataset.value === "true";
         if (key === "auto_rotate") this.cb.onSettingsPatch({ auto_rotate: value });
         else if (key === "danmaku") this.cb.onSettingsPatch({ danmaku: value });
+        break;
+      }
+      case "set-pref": {
+        const key = el.dataset.key || "";
+        const raw = el.dataset.value || "";
+        const val: string | number = el.dataset.type === "number" ? Number(raw) : raw;
+        if (key === "video_quality") this.cb.onSettingsPatch({ video_quality: String(val) });
+        else if (key === "danmaku_opacity") this.cb.onSettingsPatch({ danmaku_opacity: Number(val) });
+        else if (key === "danmaku_scale") this.cb.onSettingsPatch({ danmaku_scale: Number(val) });
+        else if (key === "danmaku_speed") this.cb.onSettingsPatch({ danmaku_speed: Number(val) });
+        else if (key === "danmaku_density") this.cb.onSettingsPatch({ danmaku_density: String(val) });
+        else if (key === "danmaku_area") this.cb.onSettingsPatch({ danmaku_area: String(val) });
         break;
       }
       default:

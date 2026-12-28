@@ -502,10 +502,29 @@ pub struct Settings {
     pub stage_quality: String,
     #[serde(default = "default_true")]
     pub auto_rotate: bool,
+    /// 弹幕总开关
     #[serde(default = "default_true")]
     pub danmaku: bool,
     #[serde(default = "default_volume")]
     pub volume: f64,
+    /// 视频清晰度偏好：auto / 1080 / 720 / 480 / 360
+    #[serde(default = "default_video_quality")]
+    pub video_quality: String,
+    /// 弹幕不透明度（0.3–1.0）
+    #[serde(default = "default_danmaku_opacity")]
+    pub danmaku_opacity: f64,
+    /// 弹幕字号倍率（0.7–1.6）
+    #[serde(default = "default_danmaku_scale")]
+    pub danmaku_scale: f64,
+    /// 弹幕滚动速度倍率（0.5–2.0）
+    #[serde(default = "default_danmaku_speed")]
+    pub danmaku_speed: f64,
+    /// 弹幕密度：sparse / normal / dense
+    #[serde(default = "default_danmaku_density")]
+    pub danmaku_density: String,
+    /// 弹幕显示区域：full（全屏）/ half（上半屏）
+    #[serde(default = "default_danmaku_area")]
+    pub danmaku_area: String,
 }
 
 fn default_quality() -> String {
@@ -517,6 +536,48 @@ fn default_true() -> bool {
 fn default_volume() -> f64 {
     0.85
 }
+fn default_video_quality() -> String {
+    "auto".into()
+}
+fn default_danmaku_opacity() -> f64 {
+    0.85
+}
+fn default_danmaku_scale() -> f64 {
+    1.0
+}
+fn default_danmaku_speed() -> f64 {
+    1.0
+}
+fn default_danmaku_density() -> String {
+    "normal".into()
+}
+fn default_danmaku_area() -> String {
+    "full".into()
+}
+
+/// 把清晰度偏好（auto / 1080 / 720 / 480 / 360，或带 p 后缀）解析成 B 站 `qn`。
+/// `auto`（以及空串）请求 80，由 B 站按当前登录态返回实际可得的最高清晰度。
+pub fn parse_quality_pref(raw: &str) -> Option<u32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some(80),
+        "1080" | "1080p" | "80" | "112" => Some(80),
+        "720" | "720p" | "64" => Some(64),
+        "480" | "480p" | "32" => Some(32),
+        "360" | "360p" | "16" => Some(16),
+        _ => None,
+    }
+}
+
+/// 把 `qn` 归一成设置里保存的清晰度偏好 slug；不认识的清晰度返回 `None`。
+pub fn quality_slug_for_qn(qn: u32) -> Option<&'static str> {
+    match qn {
+        80 | 112 | 116 | 120 => Some("1080"),
+        64 => Some("720"),
+        32 => Some("480"),
+        16 => Some("360"),
+        _ => None,
+    }
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -526,6 +587,12 @@ impl Default for Settings {
             auto_rotate: true,
             danmaku: true,
             volume: default_volume(),
+            video_quality: default_video_quality(),
+            danmaku_opacity: default_danmaku_opacity(),
+            danmaku_scale: default_danmaku_scale(),
+            danmaku_speed: default_danmaku_speed(),
+            danmaku_density: default_danmaku_density(),
+            danmaku_area: default_danmaku_area(),
         }
     }
 }
@@ -538,6 +605,12 @@ pub struct PublicSettings {
     pub auto_rotate: bool,
     pub danmaku: bool,
     pub volume: f64,
+    pub video_quality: String,
+    pub danmaku_opacity: f64,
+    pub danmaku_scale: f64,
+    pub danmaku_speed: f64,
+    pub danmaku_density: String,
+    pub danmaku_area: String,
 }
 
 impl From<&Settings> for PublicSettings {
@@ -554,6 +627,12 @@ impl From<&Settings> for PublicSettings {
             auto_rotate: s.auto_rotate,
             danmaku: s.danmaku,
             volume: s.volume,
+            video_quality: s.video_quality.clone(),
+            danmaku_opacity: s.danmaku_opacity,
+            danmaku_scale: s.danmaku_scale,
+            danmaku_speed: s.danmaku_speed,
+            danmaku_density: s.danmaku_density.clone(),
+            danmaku_area: s.danmaku_area.clone(),
         }
     }
 }
@@ -570,6 +649,18 @@ pub struct SettingsPatch {
     pub danmaku: Option<bool>,
     #[serde(default)]
     pub volume: Option<f64>,
+    #[serde(default)]
+    pub video_quality: Option<String>,
+    #[serde(default)]
+    pub danmaku_opacity: Option<f64>,
+    #[serde(default)]
+    pub danmaku_scale: Option<f64>,
+    #[serde(default)]
+    pub danmaku_speed: Option<f64>,
+    #[serde(default)]
+    pub danmaku_density: Option<String>,
+    #[serde(default)]
+    pub danmaku_area: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -693,5 +784,25 @@ mod tests {
         assert!(p.sessdata_set);
         assert_eq!(p.sessdata_tail, "567890");
         assert!(!serde_json::to_string(&p).unwrap().contains("abcdef"));
+    }
+
+    #[test]
+    fn quality_presets_map_to_qn_and_back() {
+        assert_eq!(parse_quality_pref("auto"), Some(80));
+        assert_eq!(parse_quality_pref(""), Some(80));
+        assert_eq!(parse_quality_pref("1080P"), Some(80));
+        assert_eq!(parse_quality_pref("720"), Some(64));
+        assert_eq!(parse_quality_pref("480p"), Some(32));
+        assert_eq!(parse_quality_pref("360"), Some(16));
+        assert_eq!(parse_quality_pref("8k"), None);
+        assert_eq!(quality_slug_for_qn(64), Some("720"));
+        assert_eq!(quality_slug_for_qn(112), Some("1080"));
+        assert_eq!(quality_slug_for_qn(999), None);
+        // 旧版 state.json 缺少新字段时用安全默认值补齐
+        let s: Settings = serde_json::from_str(r#"{"sessdata":"x","stage_quality":"high"}"#).unwrap();
+        assert_eq!(s.video_quality, "auto");
+        assert!((s.danmaku_opacity - 0.85).abs() < 1e-9);
+        assert_eq!(s.danmaku_density, "normal");
+        assert_eq!(s.danmaku_area, "full");
     }
 }

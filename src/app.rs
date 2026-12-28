@@ -109,6 +109,12 @@ pub struct BiliApp {
     pub pref_quality: String,
     pub pref_auto_rotate: bool,
     pub pref_danmaku: bool,
+    pub pref_video_quality: String,
+    pub pref_danmaku_opacity: f64,
+    pub pref_danmaku_scale: f64,
+    pub pref_danmaku_speed: f64,
+    pub pref_danmaku_density: String,
+    pub pref_danmaku_area: String,
     pub sessdata_input: String,
     pub sessdata_set: bool,
     pub sessdata_tail: String,
@@ -163,6 +169,12 @@ impl BiliApp {
         let pref_quality = persisted.settings.stage_quality.clone();
         let pref_auto_rotate = persisted.settings.auto_rotate;
         let pref_danmaku = persisted.settings.danmaku;
+        let pref_video_quality = persisted.settings.video_quality.clone();
+        let pref_danmaku_opacity = persisted.settings.danmaku_opacity;
+        let pref_danmaku_scale = persisted.settings.danmaku_scale;
+        let pref_danmaku_speed = persisted.settings.danmaku_speed;
+        let pref_danmaku_density = persisted.settings.danmaku_density.clone();
+        let pref_danmaku_area = persisted.settings.danmaku_area.clone();
         let sess = persisted.settings.sessdata.trim();
         let sessdata_set = !sess.is_empty();
         let sessdata_tail = if sess.len() > 6 {
@@ -202,6 +214,12 @@ impl BiliApp {
             pref_quality,
             pref_auto_rotate,
             pref_danmaku,
+            pref_video_quality,
+            pref_danmaku_opacity,
+            pref_danmaku_scale,
+            pref_danmaku_speed,
+            pref_danmaku_density,
+            pref_danmaku_area,
             sessdata_input: String::new(),
             sessdata_set,
             sessdata_tail,
@@ -411,6 +429,12 @@ impl BiliApp {
         self.pref_quality = snap.settings.stage_quality;
         self.pref_auto_rotate = snap.settings.auto_rotate;
         self.pref_danmaku = snap.settings.danmaku;
+        self.pref_video_quality = snap.settings.video_quality;
+        self.pref_danmaku_opacity = snap.settings.danmaku_opacity;
+        self.pref_danmaku_scale = snap.settings.danmaku_scale;
+        self.pref_danmaku_speed = snap.settings.danmaku_speed;
+        self.pref_danmaku_density = snap.settings.danmaku_density;
+        self.pref_danmaku_area = snap.settings.danmaku_area;
         self.sessdata_set = snap.settings.sessdata_set;
         self.sessdata_tail = snap.settings.sessdata_tail;
         if !snap.data_dir.is_empty() {
@@ -440,6 +464,12 @@ impl BiliApp {
                     "stage_quality": self.pref_quality,
                     "auto_rotate": self.pref_auto_rotate,
                     "danmaku": self.pref_danmaku,
+                    "video_quality": self.pref_video_quality,
+                    "danmaku_opacity": self.pref_danmaku_opacity,
+                    "danmaku_scale": self.pref_danmaku_scale,
+                    "danmaku_speed": self.pref_danmaku_speed,
+                    "danmaku_density": self.pref_danmaku_density,
+                    "danmaku_area": self.pref_danmaku_area,
                 }
             }));
         }
