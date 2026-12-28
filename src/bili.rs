@@ -1087,6 +1087,8 @@ fn build_playinfo(bvid: &str, cid: u64, data: &Value, logged_in: bool) -> PlayIn
         dolby_vision: false,
         dolby_audio: false,
         support_tags: Vec::new(),
+        merged: false,
+        merge: None,
     }
 }
 
@@ -1117,6 +1119,14 @@ pub struct DownloadPlan {
     pub dolby_vision: bool,
     pub duration: u32,
     pub note: String,
+}
+
+/// 一次播放请求的解析结果：基础 `PlayInfo`（含完整清晰度目录）+ 真实选流计划。
+/// 只探测一次 `fnval=4048` 元数据，供合流播放同时判断「该档位能否直接用单文件播放」与「是否走 DASH 合流」。
+#[derive(Debug, Clone)]
+pub struct PlaybackPlan {
+    pub info: PlayInfo,
+    pub plan: DownloadPlan,
 }
 
 #[derive(Debug, Clone)]
@@ -1305,6 +1315,31 @@ impl BiliClient {
         auto: bool,
         allow_dash: bool,
     ) -> Result<DownloadPlan, BiliError> {
+        let (_, plan) = self.plan_impl(bvid, cid, wish_qn, auto, allow_dash).await?;
+        Ok(plan)
+    }
+
+    /// 播放用解析：与 `download_plan` 同一套选流逻辑（`allow_dash=true`），但同时返回带完整清晰度目录的基础
+    /// `PlayInfo`，且整次解析只请求一次 `playurl` 与一次元数据探测。供 `/api/play?merge=1` 判断是否走后台合流播放。
+    pub async fn playback_plan(
+        &self,
+        bvid: &str,
+        cid: u64,
+        wish_qn: u32,
+        auto: bool,
+    ) -> Result<PlaybackPlan, BiliError> {
+        let (info, plan) = self.plan_impl(bvid, cid, wish_qn, auto, true).await?;
+        Ok(PlaybackPlan { info, plan })
+    }
+
+    async fn plan_impl(
+        &self,
+        bvid: &str,
+        cid: u64,
+        wish_qn: u32,
+        auto: bool,
+        allow_dash: bool,
+    ) -> Result<(PlayInfo, DownloadPlan), BiliError> {
         let _ = self.ensure_session().await;
         let cookie = self.cookie_header().await;
         let request_qn = if auto { 80 } else { wish_qn.clamp(16, 127) };
@@ -1374,18 +1409,21 @@ impl BiliClient {
                 bandwidth: dv.bandwidth,
                 codecs: dv.codecs.clone(),
             };
-            return Ok(DownloadPlan {
-                quality: dv.qn,
-                quality_label: label,
-                kind: DownloadKind::Dash {
-                    video: video_stream,
-                    audio,
+            return Ok((
+                single_info,
+                DownloadPlan {
+                    quality: dv.qn,
+                    quality_label: label,
+                    kind: DownloadKind::Dash {
+                        video: video_stream,
+                        audio,
+                    },
+                    hdr: cq.as_ref().map(|q| q.hdr).unwrap_or(false),
+                    dolby_vision: cq.as_ref().map(|q| q.dolby_vision).unwrap_or(false),
+                    duration,
+                    note,
                 },
-                hdr: cq.as_ref().map(|q| q.hdr).unwrap_or(false),
-                dolby_vision: cq.as_ref().map(|q| q.dolby_vision).unwrap_or(false),
-                duration,
-                note,
-            });
+            ));
         }
 
         // 单文件直下
@@ -1419,7 +1457,7 @@ impl BiliClient {
                 note.push_str("未检测到 ffmpeg，使用单文件直下（无法合流 DASH 高档位）");
             }
             let cq = catalog_of(qn);
-            return Ok(DownloadPlan {
+            let plan = DownloadPlan {
                 quality: qn,
                 quality_label: single_info.quality_label.clone(),
                 kind: DownloadKind::Single { segments },
@@ -1427,7 +1465,8 @@ impl BiliClient {
                 dolby_vision: cq.as_ref().map(|q| q.dolby_vision).unwrap_or(false),
                 duration: single_info.duration,
                 note,
-            });
+            };
+            return Ok((single_info, plan));
         }
 
         Err(BiliError::Parse(
@@ -1619,6 +1658,8 @@ fn build_quality_catalog(
                 .collect()
         })
         .unwrap_or_default();
+    // DASH 音轨是否可用（普通 AAC / 杜比音效 / FLAC 任一存在即可合流）
+    let dash_has_audio = !parse_dash_audios(data).is_empty();
     let dolby_audio = data["dash"]["dolby"]["audio"]
         .as_array()
         .map(|a| !a.is_empty())
@@ -1660,6 +1701,9 @@ fn build_quality_catalog(
         let playable = actual_playable.contains(&qn);
         let needs_merge = dash_ids.contains(&qn) && !single_set.contains(&qn);
         let downloadable = single_set.contains(&qn) || dash_ids.contains(&qn);
+        // DASH 音视频齐全且不是试看片段里的越级档位 → 检测到 ffmpeg 时可由后台合流播放
+        let merge_playable =
+            needs_merge && downloadable && dash_has_audio && !(preview && qn > info.quality);
         let note = if !downloadable {
             if preview && qn > info.quality {
                 "需大会员".into()
@@ -1694,6 +1738,7 @@ fn build_quality_catalog(
             playable,
             downloadable,
             needs_merge,
+            merge_playable,
             note,
             tags,
         });
@@ -2247,6 +2292,7 @@ mod tests {
                     { "id": 32, "codecid": 7 },
                     { "id": 16, "codecid": 7 }
                 ],
+                "audio": [{ "id": 30280, "baseUrl": "https://cdn.example/a.m4s" }],
                 "dolby": { "type": 1, "audio": [{ "id": 30250 }] },
                 "flac": { "audio": null }
             }
@@ -2295,13 +2341,17 @@ mod tests {
         assert!(q64.playable && q64.downloadable && !q64.needs_merge);
         assert_eq!(q64.note, "");
         let q32 = qualities.iter().find(|q| q.qn == 32).unwrap();
-        assert!(q32.downloadable && q32.needs_merge && !q32.playable);
+        // playable 仍表示旧链路能否直接播；merge_playable 表示 DASH 音视频齐备、检测到 ffmpeg 时可合流播放
+        assert!(q32.downloadable && q32.needs_merge && !q32.playable && q32.merge_playable);
         assert_eq!(q32.note, "需合流");
+        let q16 = qualities.iter().find(|q| q.qn == 16).unwrap();
+        // 360P 同样在单文件 accept 列表里，不需要合流
+        assert!(q16.playable && q16.downloadable && !q16.needs_merge && !q16.merge_playable);
         let q80 = qualities.iter().find(|q| q.qn == 80).unwrap();
-        assert!(!q80.playable && !q80.downloadable);
+        assert!(!q80.playable && !q80.downloadable && !q80.merge_playable);
         assert_eq!(q80.note, "需登录");
         let q120n = qualities.iter().find(|q| q.qn == 120).unwrap();
-        assert!(!q120n.downloadable);
+        assert!(!q120n.downloadable && !q120n.merge_playable);
         assert_eq!(q120n.note, "需登录 · 大会员");
 
         // 已登录 + 探测到 1080P DASH 流：1080P 变为可下载且需合流
@@ -2316,14 +2366,33 @@ mod tests {
                 { "quality": 80, "new_description": "1080P 高清", "codecs": ["avc1.640032"] },
                 { "quality": 64, "new_description": "720P 准高清", "codecs": ["avc1.640028"] }
             ],
-            "dash": { "video": [{ "id": 80, "codecid": 7 }, { "id": 32, "codecid": 7 }] }
+            "dash": {
+                "video": [{ "id": 80, "codecid": 7 }, { "id": 32, "codecid": 7 }],
+                "audio": [{ "id": 30280, "baseUrl": "https://cdn.example/a.m4s" }]
+            }
         });
         let (q2, ..) = build_quality_catalog(&data2, &logged);
         let q80b = q2.iter().find(|q| q.qn == 80).unwrap();
-        assert!(q80b.downloadable && q80b.needs_merge && !q80b.playable);
+        assert!(q80b.downloadable && q80b.needs_merge && !q80b.playable && q80b.merge_playable);
         assert_eq!(q80b.note, "需合流");
         let q120b = q2.iter().find(|q| q.qn == 120).unwrap();
+        assert!(!q120b.merge_playable);
         assert_eq!(q120b.note, "需大会员");
+
+        // 探测到 DASH 视频流但没有任何可用音轨：不能合流播放（仅能下载视频流）
+        let no_audio = json!({
+            "accept_quality": [64, 32],
+            "accept_description": ["高清 720P", "清晰 480P"],
+            "support_formats": [
+                { "quality": 64, "new_description": "720P 准高清", "codecs": ["avc1.640028"] },
+                { "quality": 32, "new_description": "480P 标清", "codecs": ["avc1.64001f"] }
+            ],
+            "dash": { "video": [{ "id": 32, "codecid": 7 }], "audio": [] }
+        });
+        let (q3, ..) = build_quality_catalog(&no_audio, &info);
+        let q32_no_audio = q3.iter().find(|q| q.qn == 32).unwrap();
+        assert!(q32_no_audio.needs_merge && q32_no_audio.downloadable);
+        assert!(!q32_no_audio.merge_playable, "缺少音轨时不能标记为可合流播放");
 
         // 探测失败（data=null）：退化为实际 accept 列表，全部标记可播可下
         let (fallback, hdr, dv, ..) = build_quality_catalog(&Value::Null, &info);

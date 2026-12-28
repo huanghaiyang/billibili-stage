@@ -9,8 +9,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, mpsc};
 
-use crate::bili::{BiliClient, BiliError, thumb_url};
+use crate::bili::{BiliClient, BiliError, DownloadKind, thumb_url};
 use crate::download::DownloadState;
+use crate::merge::{MergeManager, merge_cache_key};
 use crate::protocol::{
     AccountInfo, CommentsResponse, DownloadsResponse, FeedResponse, HistoryItem, PlayInfo,
     PublicSettings, RelatedResponse, SearchResponse, Settings, SettingsPatch, StateSnapshot,
@@ -89,6 +90,7 @@ pub struct Backend {
     pub images: ImageCache,
     pub hub: Hub,
     pub downloads: DownloadState,
+    pub merge: Arc<MergeManager>,
     feeds: RwLock<HashMap<String, CachedFeed>>,
     account_cache: RwLock<(AccountInfo, i64)>,
     ui_tx: Mutex<Option<mpsc::Sender<UiEvent>>>,
@@ -107,6 +109,7 @@ impl Backend {
         std::fs::create_dir_all(&data_dir)?;
         let store = Store::load(&data_dir);
         let downloads = DownloadState::load(&data_dir);
+        let merge = Arc::new(MergeManager::new(&data_dir));
         let bili = BiliClient::new()?;
         let backend = Arc::new(Self {
             data_dir,
@@ -116,6 +119,7 @@ impl Backend {
             images: ImageCache::new(280),
             hub: Hub::default(),
             downloads,
+            merge,
             feeds: RwLock::new(HashMap::new()),
             account_cache: RwLock::new((AccountInfo::default(), 0)),
             ui_tx: Mutex::new(None),
@@ -270,6 +274,7 @@ impl Backend {
     /// 获取播放信息，并把 B 站直链包装成本地代理地址，规避 Referer 校验与跨域限制。
     /// `qn` 为期望清晰度（16/32/64/80；0 视为 80 自动）。UGC 稿件切换 360P/720P 真实生效；
     /// 完整 PGC 剧集匿名只能拿到 360P，返回的 `quality/quality_label` 始终是上游实际下发的档位。
+    /// 该入口不触发合流播放；需要播放 DASH 高档位时使用 [`Backend::playback`]。
     pub async fn playinfo(
         &self,
         bvid: &str,
@@ -277,14 +282,100 @@ impl Backend {
         qn: u32,
     ) -> Result<PlayInfo, BiliError> {
         let qn = if qn == 0 { 80 } else { qn.min(127) };
-        let cid = match cid {
-            Some(c) if c != 0 => c,
-            _ => {
-                let detail = self.bili.view(bvid).await?;
-                detail.cid
-            }
-        };
+        let cid = self.resolve_cid(bvid, cid).await?;
         let mut info = self.bili.playurl(bvid, cid, qn).await?;
+        self.wrap_media_urls(&mut info, bvid, cid, qn);
+        self.mark_merge_capability(&mut info, false);
+        Ok(info)
+    }
+
+    async fn resolve_cid(&self, bvid: &str, cid: Option<u64>) -> Result<u64, BiliError> {
+        match cid {
+            Some(c) if c != 0 => Ok(c),
+            _ => Ok(self.bili.view(bvid).await?.cid),
+        }
+    }
+
+    /// 统一播放入口：`merge=true` 且本机检测到 ffmpeg 时，仅提供 DASH 分离音视频流的高清档位
+    /// （480P 及以上、1080P60、4K、HDR 等）会在后台下载音视频并用 ffmpeg 合流为本地 MP4，
+    /// 完成前返回 `merge` 进度供前端轮询，完成后 `urls` 指向 `/api/merged/<id>.mp4`。
+    ///
+    /// - 单文件更合适（如匿名「自动」选 720P 单文件）时与原播放链路完全一致；
+    /// - `auto=true` 时会在单文件与 DASH 中选 qn 更高者，因此登录用户「自动」可直接合流播放最高档；
+    /// - 未检测到 ffmpeg 时自动退回原单文件/无声兜底链路，清晰度目录仍如实标注需 ffmpeg。
+    pub async fn playback(
+        self: &Arc<Self>,
+        bvid: &str,
+        cid: Option<u64>,
+        qn: u32,
+        auto: bool,
+        merge: bool,
+    ) -> Result<PlayInfo, BiliError> {
+        let qn = if qn == 0 { 80 } else { qn.min(127) };
+        let cid = self.resolve_cid(bvid, cid).await?;
+        let ffmpeg_ready = self.ffmpeg_path().is_some();
+        let (mut info, plan) = if merge && ffmpeg_ready {
+            let pb = self.bili.playback_plan(bvid, cid, qn, auto).await?;
+            (pb.info, Some(pb.plan))
+        } else {
+            (self.bili.playurl(bvid, cid, qn).await?, None)
+        };
+        self.mark_merge_capability(&mut info, merge);
+
+        if let Some(plan) = plan {
+            if let DownloadKind::Dash { video, audio } = &plan.kind {
+                let key = merge_cache_key(bvid, cid, plan.quality, video, audio, plan.duration);
+                // 元数据先切到真实选中的合流档位，准备阶段前端即可显示目标清晰度
+                info.quality = plan.quality;
+                info.quality_label = plan.quality_label.clone();
+                info.format = "mp4".into();
+                info.hdr = plan.hdr;
+                info.dolby_vision = plan.dolby_vision;
+                if plan.duration > 0 {
+                    info.duration = plan.duration;
+                }
+                let est_size = video.size.saturating_add(audio.size);
+                if est_size > 0 {
+                    info.size = est_size;
+                }
+                info.backups.clear();
+                info.merged = false;
+                info.merge = None;
+                let progress = self.merge.get_or_start(
+                    self,
+                    key.clone(),
+                    plan.quality,
+                    plan.quality_label.clone(),
+                    video.clone(),
+                    audio.clone(),
+                );
+                if progress.status == "done" {
+                    if progress.downloaded > 0 {
+                        info.size = progress.downloaded;
+                    }
+                    let base = self.base_url();
+                    info.urls = vec![format!(
+                        "{base}/api/merged/{}.mp4",
+                        urlencoding::encode(&key)
+                    )];
+                    info.segments = vec![info.duration as f64];
+                    info.merged = true;
+                    info.merge = None;
+                } else {
+                    info.urls.clear();
+                    info.segments.clear();
+                    info.merge = Some(progress);
+                }
+                return Ok(info);
+            }
+        }
+
+        self.wrap_media_urls(&mut info, bvid, cid, qn);
+        Ok(info)
+    }
+
+    /// 把 B 站直链包装成本地 `/api/media` 代理地址，并清空仅供内部重试使用的备用直链。
+    fn wrap_media_urls(&self, info: &mut PlayInfo, bvid: &str, cid: u64, qn: u32) {
         let base = self.base_url();
         let bv_enc = urlencoding::encode(bvid).into_owned();
         let mut wrapped = Vec::with_capacity(info.urls.len());
@@ -311,7 +402,35 @@ impl Backend {
         }
         info.urls = wrapped;
         info.backups.clear();
-        Ok(info)
+    }
+
+    /// 将清晰度目录中的 DASH 合流能力与本机 ffmpeg 可用性合并：
+    /// - `merge_enabled=true` 且检测到 ffmpeg：可合流档位标为可播并提示「合流播放」；
+    /// - `merge_enabled=true` 但没有 ffmpeg：保持不可播（若原本是无声 DASH 兜底则保留可播并说明）；
+    /// - `merge_enabled=false`（旧链路调用）：不把合流档位标为可播，仅说明需要 `merge=1`。
+    fn mark_merge_capability(&self, info: &mut PlayInfo, merge_enabled: bool) {
+        let ffmpeg_ready = self.ffmpeg_path().is_some();
+        for q in &mut info.qualities {
+            if !q.merge_playable {
+                continue;
+            }
+            if !merge_enabled {
+                if ffmpeg_ready {
+                    q.note = "需合流播放（/api/play?merge=1）".into();
+                } else if q.playable {
+                    q.note = "当前为无声兜底流；安装 ffmpeg 可合流播放".into();
+                } else {
+                    q.note = "需安装 ffmpeg 才能合流播放（仍可下载）".into();
+                }
+            } else if ffmpeg_ready {
+                q.playable = true;
+                q.note = "合流播放（首次自动缓存，之后秒开）".into();
+            } else if q.playable {
+                q.note = "当前为无声兜底流；安装 ffmpeg 可合流播放".into();
+            } else {
+                q.note = "需安装 ffmpeg 才能合流播放（仍可下载）".into();
+            }
+        }
     }
 
     /// 重新解析指定分段的直链（首选 + 备用 CDN），供 `/api/media` 在上游返回 403/404 时重试。

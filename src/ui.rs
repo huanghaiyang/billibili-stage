@@ -1678,7 +1678,7 @@ impl BiliApp {
                         // 关于
                         ui.column().w_fill().gap(8).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
                             ui.text("关于 BiliStage").text_size(16.5).font_bold();
-                            about_row(ui, "版本", "v1.3.0 · BiliStage 哔哩星幕");
+                            about_row(ui, "版本", "v1.4.0 · BiliStage 哔哩星幕");
                             about_row(
                                 ui,
                                 "技术栈",

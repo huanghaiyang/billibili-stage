@@ -1136,6 +1136,37 @@ kbd {
   word-break: break-word;
 }
 
+/* 合流播放加载进度：居中卡片内文字下方的细进度条 */
+.center-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cin-loading .center-body {
+  width: 340px;
+  max-width: 58vw;
+}
+
+.cin-loading-bar {
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.13);
+  overflow: hidden;
+}
+
+.cin-loading-bar i {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #fb7299, #7ee0ff);
+  box-shadow: 0 0 10px rgba(251, 114, 153, 0.55);
+  transition: width 0.35s ease;
+}
+
 .center-actions {
   display: flex;
   align-items: center;

@@ -322,6 +322,8 @@ export class CinemaOverlay {
   private loadingEl!: HTMLElement;
   private loadingTitle!: HTMLElement;
   private loadingSub!: HTMLElement;
+  private loadingBar!: HTMLElement;
+  private loadingFill!: HTMLElement;
   private errorEl!: HTMLElement;
   private errorMsgEl!: HTMLElement;
   private centerPlay!: HTMLButtonElement;
@@ -376,7 +378,10 @@ export class CinemaOverlay {
 
       <div class="cin-loading center-card glass-strong" id="cin-loading">
         <div class="spinner"></div>
-        <div class="center-text"><b id="cin-loading-title">正在解析 3D 视频流…</b><span id="cin-loading-sub">获取匿名 720P 播放地址 · 预热曲面巨幕</span></div>
+        <div class="center-body">
+          <div class="center-text"><b id="cin-loading-title">正在解析 3D 视频流…</b><span id="cin-loading-sub">获取匿名 720P 播放地址 · 预热曲面巨幕</span></div>
+          <div class="cin-loading-bar" id="cin-loading-bar" hidden><i id="cin-loading-fill"></i></div>
+        </div>
       </div>
 
       <div class="cin-error center-card glass-strong error-card" id="cin-error" hidden>
@@ -442,6 +447,8 @@ export class CinemaOverlay {
     this.loadingEl = this.q("#cin-loading");
     this.loadingTitle = this.q("#cin-loading-title");
     this.loadingSub = this.q("#cin-loading-sub");
+    this.loadingBar = this.q("#cin-loading-bar");
+    this.loadingFill = this.q("#cin-loading-fill");
     this.errorEl = this.q("#cin-error");
     this.errorMsgEl = this.q("#cin-error-msg");
     this.centerPlay = this.q<HTMLButtonElement>("#cin-center-play");
@@ -889,13 +896,25 @@ export class CinemaOverlay {
     this.favBtn.title = favorite ? "取消收藏" : "收藏到本地";
   }
 
-  setLoading(loading: boolean, title?: string, sub?: string) {
+  /**
+   * 加载遮罩。`progress` 为 0–1 时在文字下方显示进度条（合流播放下载/合流进度）；
+   * 传 `null` 或省略时隐藏进度条。
+   */
+  setLoading(loading: boolean, title?: string, sub?: string, progress?: number | null) {
     this.loading = loading;
     if (loading) {
       this.error = "";
       this.errorEl.hidden = true;
       if (title) this.loadingTitle.textContent = title;
       if (sub) this.loadingSub.textContent = sub;
+      const showBar = typeof progress === "number" && Number.isFinite(progress);
+      this.loadingBar.hidden = !showBar;
+      if (showBar) {
+        const pct = Math.max(0, Math.min(100, Math.round(progress * 1000) / 10));
+        this.loadingFill.style.width = `${pct}%`;
+      }
+    } else {
+      this.loadingBar.hidden = true;
     }
     this.loadingEl.hidden = !loading;
     this.syncPlayButtons();
@@ -905,6 +924,7 @@ export class CinemaOverlay {
     this.error = message || "";
     this.loading = false;
     this.loadingEl.hidden = true;
+    this.loadingBar.hidden = true;
     this.errorEl.hidden = !this.error;
     if (this.error) this.errorMsgEl.textContent = truncate(this.error, 120);
     this.syncPlayButtons();

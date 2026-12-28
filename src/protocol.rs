@@ -579,6 +579,10 @@ pub struct QualityOption {
     /// 下载是否需音视频合流（仅 DASH 提供，需要 ffmpeg）。
     #[serde(default)]
     pub needs_merge: bool,
+    /// DASH 视频流与音轨齐备：检测到 ffmpeg 时可后台合流为本地 MP4 并直接在放映厅播放。
+    /// 后端会结合 ffmpeg 可用性把该档位的 `playable` / `note` 更新为最终结果。
+    #[serde(default)]
+    pub merge_playable: bool,
     /// 不可用原因 / 下载方式提示（「需登录」「需大会员」「需登录 · 大会员」等）。
     #[serde(default)]
     pub note: String,
@@ -620,6 +624,34 @@ pub struct PlayInfo {
     /// 汇总徽标：HDR / 杜比视界 / 8K / 4K / 60帧 / 高码率 / 杜比音效。
     #[serde(default)]
     pub support_tags: Vec<String>,
+    /// 当前 `urls` 是否指向后台合流出的本地 MP4（`/api/merged/<id>`）。
+    #[serde(default)]
+    pub merged: bool,
+    /// 合流尚未完成时的进度信息；完成后为 `None`，此时 `urls` 已是可播放的本地地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeProgress>,
+}
+
+/// 后台合流播放任务的状态快照：`/api/play?merge=1` 进行中时下发给前端轮询，`/api/merge/<id>` 也返回它。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MergeProgress {
+    /// 合流缓存 id（同时是 `/api/merged/<id>` 的文件名）。
+    pub id: String,
+    /// preparing / downloading / merging / done / error
+    pub status: String,
+    /// 中文阶段描述（如「正在下载视频流…」「音视频合流中…」）。
+    pub phase: String,
+    /// 0.0 – 1.0
+    pub progress: f64,
+    /// 失败原因（status=error 时）。
+    pub error: String,
+    /// 实际合流/播放的清晰度 qn。
+    pub quality: u32,
+    pub quality_label: String,
+    pub downloaded: u64,
+    pub total: u64,
+    /// 当前下载速度（字节/秒）。
+    pub speed: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

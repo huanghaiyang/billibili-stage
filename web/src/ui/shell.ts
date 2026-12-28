@@ -939,7 +939,7 @@ export class StandaloneShell {
 
         <section class="set-card">
           <div class="set-card-head"><h3>关于 BiliStage</h3></div>
-          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.3.0")} · BiliStage 哔哩星幕</b></div>
+          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.4.0")} · BiliStage 哔哩星幕</b></div>
           <div class="about-row"><span>技术栈</span><b>Rust 2024 · CPUI 0.4.3（原生壳）· Vite 8 · Three.js r188 · WebView2</b></div>
           <div class="about-row"><span>独立网页版</span><b>由同一个 Rust 本地服务托管，浏览器里同样可以体验完整的 3D 星轨画廊与曲面放映厅。</b></div>
           <div class="about-row"><span>数据目录</span><b class="mono">${escapeHtml(dataDir || "—")}</b></div>

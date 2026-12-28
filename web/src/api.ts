@@ -5,6 +5,7 @@ import type {
   DownloadRequest,
   DownloadsResponse,
   FeedResponse,
+  MergeProgress,
   PlayInfo,
   RelatedResponse,
   SearchResponse,
@@ -75,14 +76,16 @@ export const api = {
   search: (q: string, page = 1) =>
     request<SearchResponse>(`/api/search?q=${encodeURIComponent(q)}&page=${page}`, undefined, 25000),
   video: (bvid: string) => request<VideoDetail>(`/api/video?bvid=${encodeURIComponent(bvid)}`, undefined, 18000),
-  play: (bvid: string, cid?: number, quality?: string) =>
+  play: (bvid: string, cid?: number, quality?: string, merge = true) =>
     request<PlayInfo>(
       `/api/play?bvid=${encodeURIComponent(bvid)}${cid ? `&cid=${cid}` : ""}${
         quality ? `&quality=${encodeURIComponent(quality)}` : ""
-      }`,
+      }${merge ? "&merge=1" : ""}`,
       undefined,
-      25000,
+      30000,
     ),
+  mergeStatus: (id: string) =>
+    request<MergeProgress>(`/api/merge/${encodeURIComponent(id)}`, undefined, 12000),
   related: (bvid: string) => request<RelatedResponse>(`/api/related?bvid=${encodeURIComponent(bvid)}`, undefined, 15000),
   comments: (params: { aid?: number; bvid?: string }) => {
     const q = params.aid

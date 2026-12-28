@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED,
     RANGE,
@@ -79,6 +79,8 @@ fn router(backend: Arc<Backend>) -> Router {
         .route("/api/history/item", delete(api_history_remove))
         .route("/api/img", get(api_img))
         .route("/api/media", get(api_media))
+        .route("/api/merge/{id}", get(api_merge_status))
+        .route("/api/merged/{name}", get(api_merged))
         .route("/api/downloads", get(api_downloads).post(api_downloads_start))
         .route("/api/downloads/cancel", post(api_download_cancel))
         .route("/api/downloads/retry", post(api_download_retry))
@@ -187,6 +189,8 @@ struct PlayQuery {
     quality: Option<String>,
     /// 直接指定 B 站 qn（优先级高于 quality；16/32/64/80）
     qn: Option<u32>,
+    /// `1` / `true`：允许高清档位走后端 DASH 合流播放（默认 0，保持旧调用行为）
+    merge: Option<String>,
 }
 
 async fn api_play(
@@ -196,18 +200,24 @@ async fn api_play(
     if q.bvid.trim().is_empty() {
         return Err(AppError::bad("缺少 bvid"));
     }
-    let effective_qn = if let Some(qn) = q.qn {
-        if qn == 0 { 80 } else { qn.min(127) }
+    let (effective_qn, auto) = if let Some(qn) = q.qn {
+        (if qn == 0 { 80 } else { qn.min(127) }, qn == 0)
     } else {
-        match q.quality.as_deref() {
-            None => 80,
+        match q.quality.as_deref().map(str::trim) {
+            None | Some("") | Some("auto") => (80, true),
             Some(raw) => match crate::protocol::parse_quality_pref(raw) {
-                Some(v) => v,
+                Some(v) => (v, false),
                 None => return Err(AppError::bad("不支持的清晰度")),
             },
         }
     };
-    Ok(Json(b.playinfo(q.bvid.trim(), q.cid, effective_qn).await?))
+    let merge = matches!(
+        q.merge.as_deref().map(str::trim),
+        Some("1") | Some("true") | Some("yes")
+    );
+    Ok(Json(
+        b.playback(q.bvid.trim(), q.cid, effective_qn, auto, merge).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -525,6 +535,153 @@ async fn api_media(
 }
 
 // ---------------------------------------------------------------------------
+// 合流播放：进度查询 + 本地合流成片（支持 Range，交给 <video> 播放/拖动）
+// ---------------------------------------------------------------------------
+
+/// 查询后台合流任务进度：`GET /api/merge/<id>`。成片已缓存时直接返回 `status=done`。
+async fn api_merge_status(
+    State(b): State<Arc<Backend>>,
+    Path(id): Path<String>,
+) -> ApiResult<crate::protocol::MergeProgress> {
+    match b.merge.status(&id) {
+        Some(p) => Ok(Json(p)),
+        None => Err(AppError {
+            status: StatusCode::NOT_FOUND,
+            message: "合流任务不存在或已过期".into(),
+        }),
+    }
+}
+
+/// 解析单段 HTTP Range（`bytes=start-end` / `bytes=start-` / `bytes=-suffix`）。
+/// `Ok(None)` 表示应忽略 Range 返回完整内容（未知单位或多段）；`Err(())` 表示范围不可满足（回 416）。
+fn parse_http_range(raw: &str, len: u64) -> Result<Option<(u64, u64)>, ()> {
+    if len == 0 {
+        return Err(());
+    }
+    let Some(rest) = raw.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if rest.contains(',') {
+        return Ok(None);
+    }
+    let Some((a, b)) = rest.split_once('-') else {
+        return Err(());
+    };
+    let (a, b) = (a.trim(), b.trim());
+    let (start, end) = if a.is_empty() {
+        let suffix: u64 = b.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        (len.saturating_sub(suffix), len - 1)
+    } else {
+        let start: u64 = a.parse().map_err(|_| ())?;
+        if start >= len {
+            return Err(());
+        }
+        let end = if b.is_empty() {
+            len - 1
+        } else {
+            b.parse::<u64>().map_err(|_| ())?.min(len - 1)
+        };
+        if end < start {
+            return Err(());
+        }
+        (start, end)
+    };
+    Ok(Some((start, end)))
+}
+
+/// 提供后台合流完成的本地 MP4：`GET /api/merged/<id>.mp4`，支持 Range / 206 以便拖动进度条与分段缓冲。
+async fn api_merged(
+    State(b): State<Arc<Backend>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let id = name.strip_suffix(".mp4").unwrap_or(&name);
+    let Some(path) = b.merge.final_path(id) else {
+        return AppError {
+            status: StatusCode::NOT_FOUND,
+            message: "合流缓存不存在或已被清理".into(),
+        }
+        .into_response();
+    };
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return AppError {
+            status: StatusCode::NOT_FOUND,
+            message: "合流缓存不存在".into(),
+        }
+        .into_response();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return AppError {
+            status: StatusCode::NOT_FOUND,
+            message: "合流缓存为空".into(),
+        }
+        .into_response();
+    }
+    let range_header = headers
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let range = match range_header.as_deref() {
+        Some(raw) => match parse_http_range(raw, len) {
+            Ok(r) => r,
+            Err(()) => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(CONTENT_RANGE, format!("bytes */{len}"))
+                    .header(ACCEPT_RANGES, "bytes")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        },
+        None => None,
+    };
+    let (start, end) = range.unwrap_or((0, len - 1));
+    let length = end - start + 1;
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return AppError {
+                status: StatusCode::NOT_FOUND,
+                message: "无法读取合流缓存".into(),
+            }
+            .into_response();
+        }
+    };
+    if start > 0 {
+        use tokio::io::AsyncSeekExt;
+        if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+            return AppError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("读取合流缓存失败：{e}"),
+            }
+            .into_response();
+        }
+    }
+    use tokio::io::AsyncReadExt;
+    let stream = tokio_util::io::ReaderStream::new(file.take(length));
+    let mut builder = Response::builder()
+        .status(if range.is_some() {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header(CONTENT_TYPE, "video/mp4")
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_LENGTH, length.to_string())
+        .header(CACHE_CONTROL, "no-store");
+    if let Some((s, e)) = range {
+        builder = builder.header(CONTENT_RANGE, format!("bytes {s}-{e}/{len}"));
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ---------------------------------------------------------------------------
 // WebSocket
 // ---------------------------------------------------------------------------
 
@@ -711,5 +868,24 @@ mod tests {
     fn cache_rules() {
         assert_eq!(cache_header("assets/a.js"), "public, max-age=31536000, immutable");
         assert_eq!(cache_header("index.html"), "no-cache");
+    }
+
+    #[test]
+    fn http_range_parsing_for_merged_streams() {
+        // 完整区间 / 开区间 / 后缀区间 / 越界截断
+        assert_eq!(parse_http_range("bytes=0-99", 1000), Ok(Some((0, 99))));
+        assert_eq!(parse_http_range("bytes=500-", 1000), Ok(Some((500, 999))));
+        assert_eq!(parse_http_range("bytes=-200", 1000), Ok(Some((800, 999))));
+        assert_eq!(parse_http_range("bytes=900-5000", 1000), Ok(Some((900, 999))));
+        assert_eq!(parse_http_range("bytes=-5000", 1000), Ok(Some((0, 999))));
+        // 不可满足：起点越界、后缀为 0、反向区间、非法数字
+        assert_eq!(parse_http_range("bytes=1000-", 1000), Err(()));
+        assert_eq!(parse_http_range("bytes=-0", 1000), Err(()));
+        assert_eq!(parse_http_range("bytes=300-200", 1000), Err(()));
+        assert_eq!(parse_http_range("bytes=abc-def", 1000), Err(()));
+        assert_eq!(parse_http_range("bytes=0-", 0), Err(()));
+        // 未知单位 / 多段 Range：忽略并返回完整内容
+        assert_eq!(parse_http_range("items=0-10", 1000), Ok(None));
+        assert_eq!(parse_http_range("bytes=0-10,20-30", 1000), Ok(None));
     }
 }

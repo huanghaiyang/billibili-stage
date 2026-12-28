@@ -74,8 +74,25 @@ export interface QualityOption {
   playable: boolean;
   downloadable: boolean;
   needs_merge: boolean;
+  /** DASH 音视频齐备，检测到 ffmpeg 时可后台合流成 MP4 直接播放 */
+  merge_playable?: boolean;
   note: string;
   tags: string[];
+}
+
+/** 后台合流播放任务进度（/api/play?merge=1 进行中返回，或 GET /api/merge/<id> 查询）。 */
+export interface MergeProgress {
+  id: string;
+  /** preparing / downloading / merging / done / error */
+  status: string;
+  phase: string;
+  progress: number;
+  error: string;
+  quality: number;
+  quality_label: string;
+  downloaded: number;
+  total: number;
+  speed: number;
 }
 
 export interface PlayInfo {
@@ -96,6 +113,10 @@ export interface PlayInfo {
   dolby_vision?: boolean;
   dolby_audio?: boolean;
   support_tags?: string[];
+  /** urls 是否指向后台合流出的本地 MP4（/api/merged/<id>.mp4） */
+  merged?: boolean;
+  /** 合流尚未完成时的进度；完成后缺省 */
+  merge?: MergeProgress;
 }
 
 export type DownloadStatus = "queued" | "resolving" | "downloading" | "merging" | "done" | "error" | "canceled";

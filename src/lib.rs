@@ -4,6 +4,7 @@ pub mod app;
 pub mod backend;
 pub mod bili;
 pub mod download;
+pub mod merge;
 pub mod protocol;
 pub mod server;
 pub mod stage;

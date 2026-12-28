@@ -1007,7 +1007,7 @@ async fn finish_canceled(backend: &Arc<Backend>, id: &str) {
 }
 
 /// 调用 ffmpeg 合流 DASH 视频流与音频流：先 `-c copy` 无损封装，失败时退回音频转 AAC 再试一次。
-fn run_ffmpeg_merge(ffmpeg: &Path, video: &Path, audio: &Path, out: &Path) -> Result<(), String> {
+pub(crate) fn run_ffmpeg_merge(ffmpeg: &Path, video: &Path, audio: &Path, out: &Path) -> Result<(), String> {
     let run = |extra: &[&str]| -> Result<std::process::Output, String> {
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
