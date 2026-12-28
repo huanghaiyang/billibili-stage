@@ -10,12 +10,15 @@ import {
   DANMAKU_SCALE_OPTIONS,
   DANMAKU_SPEED_OPTIONS,
   escapeHtml,
+  formatBytes,
   formatCount,
   formatDate,
   formatDuration,
+  formatSpeed,
   formatTime,
   truncate,
   type AccountInfo,
+  type DownloadJob,
   type HistoryItem,
   type PublicSettings,
   type SearchResponse,
@@ -24,7 +27,16 @@ import {
   type VideoCard,
 } from "../types";
 
-export type ShellPage = "explore" | "watch" | "search" | "favorites" | "history" | "settings";
+export type ShellPage = "explore" | "watch" | "search" | "favorites" | "history" | "downloads" | "settings";
+
+export interface DownloadsPayload {
+  items: DownloadJob[];
+  dir: string;
+  ffmpeg: boolean;
+  active: number;
+  defaultDir: string;
+  bvid: string;
+}
 
 export interface PlayerBarState {
   video: VideoCard | null;
@@ -44,6 +56,7 @@ export interface ChromeState {
   subtitle: string;
   favoritesCount: number;
   historyCount: number;
+  downloadsCount?: number;
   immersive: boolean;
   player: PlayerBarState;
 }
@@ -71,6 +84,8 @@ export interface ShellCallbacks {
   onSaveSessdata: (value: string) => void;
   onClearSessdata: () => void;
   onSettingsPatch: (patch: SettingsPatch) => void;
+  onDownloadAction: (action: string, id?: string) => void;
+  onRefreshDownloads: () => void;
   onClosePanel: () => void;
   onGoExplore: () => void;
 }
@@ -100,6 +115,7 @@ export class StandaloneShell {
   private watchBadge!: HTMLElement;
   private favCountEl!: HTMLElement;
   private hisCountEl!: HTMLElement;
+  private dlCountEl!: HTMLElement;
 
   private spEmpty!: HTMLElement;
   private spMain!: HTMLElement;
@@ -116,7 +132,8 @@ export class StandaloneShell {
 
   private panelOpen = false;
   private panelPage: ShellPage = "search";
-  private confirmClear: "favorites" | "history" | null = null;
+  private confirmClear: "favorites" | "history" | "download-file" | null = null;
+  private confirmId = "";
   private confirmTimer: number | null = null;
   private panelCards = new Map<string, VideoCard>();
   private panelResume = new Map<string, number>();
@@ -125,7 +142,9 @@ export class StandaloneShell {
   private lastFavs: VideoCard[] | null = null;
   private lastHistory: HistoryItem[] | null = null;
   private lastSettings: { settings: PublicSettings; account: AccountInfo; dataDir: string; version: string } | null = null;
+  private lastDownloads: DownloadsPayload | null = null;
   private sessDraft = "";
+  private dlDirDraft = "";
 
   constructor(
     private readonly root: HTMLElement,
@@ -156,6 +175,7 @@ export class StandaloneShell {
           <div class="sh-label">我的内容库</div>
           <button class="sh-nav" data-nav="favorites">${icon("heart", 17)}<span>我的收藏</span><em class="badge" id="sh-fav-count">0</em></button>
           <button class="sh-nav" data-nav="history">${icon("clock", 17)}<span>观看历史</span><em class="badge" id="sh-his-count">0</em></button>
+          <button class="sh-nav" data-nav="downloads">${icon("download", 17)}<span>下载管理</span><em class="badge" id="sh-dl-count" hidden>0</em></button>
           <button class="sh-nav" data-nav="settings">${icon("settings", 17)}<span>设置</span></button>
         </div>
         <div class="sh-side-line"></div>
@@ -219,6 +239,7 @@ export class StandaloneShell {
     this.watchBadge = this.root.querySelector("#sh-watch-badge") as HTMLElement;
     this.favCountEl = this.root.querySelector("#sh-fav-count") as HTMLElement;
     this.hisCountEl = this.root.querySelector("#sh-his-count") as HTMLElement;
+    this.dlCountEl = this.root.querySelector("#sh-dl-count") as HTMLElement;
 
     this.spEmpty = this.root.querySelector("#sp-empty") as HTMLElement;
     this.spMain = this.root.querySelector("#sp-main") as HTMLElement;
@@ -299,15 +320,25 @@ export class StandaloneShell {
       const t = ev.target as HTMLElement;
       if (t.id === "sh-sess-input") {
         this.sessDraft = (t as HTMLInputElement).value;
+      } else if (t.id === "sh-dl-dir-input") {
+        this.dlDirDraft = (t as HTMLInputElement).value;
       }
     });
     this.panelRoot.addEventListener("keydown", (ev) => {
-      if ((ev.target as HTMLElement).id === "sh-sess-input") {
+      const target = ev.target as HTMLElement;
+      const key = (ev as KeyboardEvent).key;
+      if (target.id === "sh-sess-input") {
         ev.stopPropagation();
-        if ((ev as KeyboardEvent).key === "Enter") {
+        if (key === "Enter") {
           ev.preventDefault();
           const btn = this.panelRoot.querySelector<HTMLElement>('[data-act="save-sess"]');
           btn?.click();
+        }
+      } else if (target.id === "sh-dl-dir-input") {
+        ev.stopPropagation();
+        if (key === "Enter") {
+          ev.preventDefault();
+          this.panelRoot.querySelector<HTMLElement>('[data-act="save-dl-dir"]')?.click();
         }
       }
     });
@@ -402,6 +433,9 @@ export class StandaloneShell {
     this.syncSidebar();
     this.favCountEl.textContent = String(state.favoritesCount);
     this.hisCountEl.textContent = String(state.historyCount);
+    const dls = state.downloadsCount ?? 0;
+    this.dlCountEl.hidden = dls <= 0;
+    this.dlCountEl.textContent = String(dls);
     if (state.player.video) {
       this.watchBadge.hidden = false;
       this.watchBadge.textContent = state.player.playing ? "播放中" : "已载入";
@@ -468,6 +502,8 @@ export class StandaloneShell {
     this.lastFavs = null;
     this.lastHistory = null;
     this.lastSettings = null;
+    this.lastDownloads = null;
+    this.dlDirDraft = "";
     this.panelCards.clear();
     this.panelResume.clear();
   }
@@ -500,6 +536,9 @@ export class StandaloneShell {
         break;
       case "settings":
         if (this.lastSettings) this.renderSettings(this.lastSettings);
+        break;
+      case "downloads":
+        if (this.lastDownloads) this.renderDownloads(this.lastDownloads);
         break;
       default:
         break;
@@ -686,6 +725,87 @@ export class StandaloneShell {
   // 设置面板
   // ------------------------------------------------------------------
 
+  // ------------------------------------------------------------------
+  // 下载管理面板
+  // ------------------------------------------------------------------
+
+  renderDownloads(data: DownloadsPayload) {
+    this.lastDownloads = data;
+    this.resetConfirm(false);
+    const items = data.items || [];
+    const activeCount = items.filter((j) => ["queued", "resolving", "downloading", "merging"].includes(j.status)).length;
+    const dirText = data.dir || data.defaultDir || "data/downloads";
+    const cards = items
+      .slice()
+      .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+      .map((j) => this.dlJobCard(j))
+      .join("");
+    const body =
+      items.length === 0
+        ? `<div class="panel-empty hero">
+            <div class="hero-orb">${icon("download", 42)}</div>
+            <b>还没有下载任务</b>
+            <span>在 3D 放映厅右上角点击“下载”按钮，即可选择清晰度并把视频保存到本地。${data.ffmpeg ? "已检测到 ffmpeg，支持 DASH 音视频合流。" : "当前未检测到 ffmpeg：仅支持单文件 MP4 直下。"}</span>
+            <button class="btn btn-glass btn-sm" data-act="goto-explore">${icon("compass", 15)} 去星轨画廊挑视频</button>
+          </div>`
+        : `<div class="dlm-list">${cards}</div>`;
+    const html = `
+      ${this.panelHead(
+        "下载管理",
+        `${items.length} 个任务${activeCount ? ` · ${activeCount} 个进行中` : ""} · ${data.ffmpeg ? "支持 DASH 音视频合流" : "未检测到 ffmpeg（仅单文件直下）"}`,
+        `<button class="btn btn-glass btn-sm" data-act="dl-refresh">${icon("refresh", 15)} 刷新</button><button class="btn btn-glass btn-sm" data-act="dl-open-dir">${icon("folder", 15)} 打开下载文件夹</button>`,
+      )}
+      <div class="dlm-dir-bar"><span>保存目录</span><b class="mono">${escapeHtml(dirText)}</b>${data.ffmpeg ? `<span class="pill ok">ffmpeg 已就绪</span>` : `<span class="pill warn">缺少 ffmpeg</span>`}</div>
+      ${body}`;
+    this.openPanel("downloads", html);
+  }
+
+  private dlJobCard(j: DownloadJob): string {
+    const active = ["queued", "resolving", "downloading", "merging"].includes(j.status);
+    const pct = Math.max(0, Math.min(100, Math.round((j.progress || 0) * 100)));
+    const statusText = j.status === "done" ? "已完成" : j.status === "error" ? "下载失败" : j.status === "canceled" ? "已取消" : j.phase || "等待中";
+    const badges = [
+      j.hdr ? `<span class="q-badge hdr">HDR</span>` : "",
+      j.dolby_vision ? `<span class="q-badge hdr">杜比视界</span>` : "",
+      j.needs_merge ? `<span class="q-badge">DASH 合流</span>` : "",
+      j.auto ? `<span class="q-badge">自动</span>` : "",
+    ].join("");
+    const bytes = j.total > 0 ? `${formatBytes(j.downloaded)} / ${formatBytes(j.total)}` : j.downloaded > 0 ? formatBytes(j.downloaded) : "";
+    const speed = active && j.speed > 0 ? ` · ${formatSpeed(j.speed)}` : "";
+    const confirming = this.confirmClear === "download-file" && this.confirmId === j.id;
+    let actions = "";
+    if (active) {
+      actions += `<button class="btn btn-glass btn-sm" data-act="dl-action" data-op="cancel" data-id="${escapeHtml(j.id)}">取消下载</button>`;
+    } else if (j.status === "error" || j.status === "canceled") {
+      actions += `<button class="btn btn-primary btn-sm" data-act="dl-action" data-op="retry" data-id="${escapeHtml(j.id)}">${icon("refresh", 14)} 重试</button>`;
+    }
+    if (j.status === "done") {
+      actions += `<button class="btn btn-primary btn-sm" data-act="dl-action" data-op="reveal" data-id="${escapeHtml(j.id)}">${icon("folder", 14)} 打开位置</button>`;
+    }
+    if (!active) {
+      actions += `<button class="btn btn-glass btn-sm" data-act="dl-action" data-op="remove" data-id="${escapeHtml(j.id)}">移除记录</button>`;
+      if (j.status === "done") {
+        actions += `<button class="btn btn-danger btn-sm${confirming ? " confirming" : ""}" data-act="dl-file-del" data-id="${escapeHtml(j.id)}">${icon("trash", 14)} ${confirming ? "再次点击确认删除文件" : "删除本地文件"}</button>`;
+      }
+    }
+    const cover = j.cover ? `<img class="dlm-cover" src="${escapeHtml(imgUrl(j.cover, 240, 136))}" alt="" loading="lazy" onerror="this.style.display='none'" />` : `<div class="dlm-cover placeholder">${icon("video", 26)}</div>`;
+    return `<div class="dlm-card ${escapeHtml(j.status)}">
+      ${cover}
+      <div class="dlm-info">
+        <div class="dlm-title-row">
+          <b class="dlm-title" title="${escapeHtml(j.title)}">${escapeHtml(j.title || j.bvid)}</b>
+          <span class="dlm-q">${escapeHtml(j.quality_label || `qn${j.qn}`)} ${badges}</span>
+        </div>
+        <div class="dlm-meta">${escapeHtml(j.author || "未知 UP")} · ${escapeHtml(j.bvid)} · ${j.status === "done" ? "100%" : `${pct}%`} · ${escapeHtml(statusText)}${bytes ? ` · ${bytes}` : ""}${speed}</div>
+        <div class="dlm-bar"><i style="width:${j.status === "done" ? 100 : pct}%"></i></div>
+        ${j.error ? `<div class="dlm-err">${escapeHtml(j.error)}</div>` : ""}
+        ${j.note ? `<div class="dlm-note">${escapeHtml(j.note)}</div>` : ""}
+        ${j.status === "done" && j.file_name ? `<div class="dlm-file"><span>成片文件</span><b title="${escapeHtml(j.file_path)}">${escapeHtml(j.file_name)}</b></div>` : ""}
+        <div class="dlm-actions">${actions}</div>
+      </div>
+    </div>`;
+  }
+
   renderSettings(data: { settings: PublicSettings; account: AccountInfo; dataDir: string; version: string }) {
     this.lastSettings = data;
     this.resetConfirm(false);
@@ -806,9 +926,20 @@ export class StandaloneShell {
           </div>
         </section>
 
+        <section class="set-card wide">
+          <div class="set-card-head"><h3>下载与本地文件</h3><span class="pill ${settings.download_dir ? "ok" : ""}">${settings.download_dir ? "自定义目录" : "默认目录 · data/downloads"}</span></div>
+          <div class="set-row-inline">
+            <input id="sh-dl-dir-input" class="text-input" type="text" placeholder="留空使用默认目录 data/downloads；可填写任意本机绝对路径，如 D:\\Videos\\BiliStage" autocomplete="off" value="${escapeHtml(this.dlDirDraft || settings.download_dir || "")}" />
+            <button class="btn btn-primary btn-sm" data-act="save-dl-dir">${icon("check", 15)} 保存目录</button>
+            <button class="btn btn-glass btn-sm" data-act="reset-dl-dir">${icon("refresh", 15)} 恢复默认</button>
+            <button class="btn btn-glass btn-sm" data-act="dl-open-dir">${icon("folder", 15)} 打开当前目录</button>
+          </div>
+          <p class="set-note">下载的视频统一保存到这里；同一视频的同档位任务会复用，支持 Range 断点续传。DASH 清晰度需要 ffmpeg 合流，未检测到 ffmpeg 时自动改用单文件 MP4 直下。</p>
+        </section>
+
         <section class="set-card">
           <div class="set-card-head"><h3>关于 BiliStage</h3></div>
-          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.2.0")} · BiliStage 哔哩星幕</b></div>
+          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.3.0")} · BiliStage 哔哩星幕</b></div>
           <div class="about-row"><span>技术栈</span><b>Rust 2024 · CPUI 0.4.3（原生壳）· Vite 8 · Three.js r188 · WebView2</b></div>
           <div class="about-row"><span>独立网页版</span><b>由同一个 Rust 本地服务托管，浏览器里同样可以体验完整的 3D 星轨画廊与曲面放映厅。</b></div>
           <div class="about-row"><span>数据目录</span><b class="mono">${escapeHtml(dataDir || "—")}</b></div>
@@ -886,6 +1017,40 @@ export class StandaloneShell {
         this.sessDraft = "";
         this.cb.onClearSessdata();
         break;
+      case "save-dl-dir": {
+        const input = this.panelRoot.querySelector<HTMLInputElement>("#sh-dl-dir-input");
+        const value = (input?.value || "").trim();
+        this.dlDirDraft = "";
+        this.cb.onSettingsPatch({ download_dir: value });
+        break;
+      }
+      case "reset-dl-dir":
+        this.dlDirDraft = "";
+        this.cb.onSettingsPatch({ download_dir: "" });
+        break;
+      case "dl-refresh":
+        this.cb.onRefreshDownloads();
+        break;
+      case "dl-open-dir":
+        this.cb.onDownloadAction("open-dir");
+        break;
+      case "dl-action": {
+        const op = el.dataset.op || "";
+        const id = el.dataset.id || undefined;
+        if (op) this.cb.onDownloadAction(op, id);
+        break;
+      }
+      case "dl-file-del": {
+        const id = el.dataset.id || "";
+        if (!id) break;
+        if (this.confirmClear === "download-file" && this.confirmId === id) {
+          this.resetConfirm(false);
+          this.cb.onDownloadAction("remove-file", id);
+        } else {
+          this.handleDlFileConfirm(id);
+        }
+        break;
+      }
       case "quality": {
         const v = el.dataset.value || "balanced";
         this.cb.onSettingsPatch({ stage_quality: v });
@@ -913,6 +1078,19 @@ export class StandaloneShell {
       default:
         break;
     }
+  }
+
+  private handleDlFileConfirm(id: string) {
+    this.confirmClear = "download-file";
+    this.confirmId = id;
+    if (this.confirmTimer !== null) window.clearTimeout(this.confirmTimer);
+    this.confirmTimer = window.setTimeout(() => {
+      this.confirmClear = null;
+      this.confirmId = "";
+      this.confirmTimer = null;
+      this.refreshPanel();
+    }, 3600);
+    this.refreshPanel();
   }
 
   private handleClearConfirm(kind: "favorites" | "history", confirm: () => void) {

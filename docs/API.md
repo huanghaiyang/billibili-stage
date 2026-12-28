@@ -31,7 +31,7 @@
 
 ### PublicSettings
 
-`sessdata_set: bool`、`sessdata_tail: string`（SESSDATA 末 6 位）、`stage_quality: "high" | "balanced" | "low"`（3D 舞台渲染画质）、`auto_rotate: bool`、`danmaku: bool`、`volume: f64`（0–1）、`video_quality: "auto" | "1080" | "720" | "480" | "360"`（视频清晰度偏好）、`danmaku_opacity: f64`（0.3–1.0）、`danmaku_scale: f64`（0.7–1.6）、`danmaku_speed: f64`（0.5–2.0）、`danmaku_density: "sparse" | "normal" | "dense"`、`danmaku_area: "full" | "half"`（弹幕显示区域）。旧版 `state.json` 缺字段时自动用默认值补齐（`auto / 0.85 / 1.0 / 1.0 / normal / full`）。
+`sessdata_set: bool`、`sessdata_tail: string`（SESSDATA 末 6 位）、`stage_quality: "high" | "balanced" | "low"`（3D 舞台渲染画质）、`auto_rotate: bool`、`danmaku: bool`、`volume: f64`（0–1）、`video_quality: string`（视频清晰度偏好：`auto` / `1080` / `720` / `480` / `360`，v1.3 也接受扩展值 `qn125` / `qn126` / `qn120` / `qn116` / `qn112` / `136` / `HDR` / `DV` / `4K` / `1080P60` / `1080P+` / `8K` 等）、`danmaku_opacity: f64`（0.3–1.0）、`danmaku_scale: f64`（0.7–1.6）、`danmaku_speed: f64`（0.5–2.0）、`danmaku_density: "sparse" | "normal" | "dense"`、`danmaku_area: "full" | "half"`（弹幕显示区域）、`download_dir: string`（下载保存目录，空字符串表示默认 `<data_dir>/downloads`）。旧版 `state.json` 缺字段时自动用默认值补齐（`auto / 0.85 / 1.0 / 1.0 / normal / full / ""`）。
 
 ### StateSnapshot
 
@@ -42,7 +42,7 @@
   "settings": PublicSettings,
   "account": { "logged_in": false, "uname": "", "mid": 0, "face": "", "level": 0 },
   "data_dir": "D:\\sgames\\bili-stage\\.runtime\\data",
-  "version": "1.2.0"
+  "version": "1.3.0"
 }
 ```
 
@@ -57,7 +57,13 @@
 | GET | `/api/feed` | `category`（默认 `popular`）、`refresh`（`true/false`，默认 false） | `FeedResponse` |
 | GET | `/api/search` | `q`（必填）、`page`（默认 1） | `SearchResponse` |
 | GET | `/api/video` | `bvid` | `VideoDetail` |
-| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid）、`quality`（可选：`auto/1080/720/480/360`，也接受 `1080p` 等写法）、`qn`（可选，直接指定 B 站 qn，优先于 `quality`） | `PlayInfo`（UGC 稿件失败或为空时自动识别 PGC `ep_id` 并改走番剧接口，见 2.4；非法 `quality` 返回 `400 不支持的清晰度`） |
+| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid）、`quality`（可选：`auto` / `1080` / `720` / `480` / `360`，或扩展写法 `qn125` / `HDR` / `DV` / `4K` / `1080P60` / `1080P+` / `8K` 等）、`qn`（可选，B 站清晰度编号 16–127，优先于 `quality`） | `PlayInfo`（含完整 `qualities` 清晰度目录与 HDR / 杜比视界 / 8K / 4K / 60帧 / 杜比音效 标记，见 2.4；UGC 稿件失败或为空时自动识别 PGC `ep_id` 改走番剧接口；非法 `quality` 返回 `400 不支持的清晰度`） |
+| GET | `/api/downloads` | — | `DownloadsResponse`（任务列表、保存目录、ffmpeg 可用性、进行中任务数，见 2.9） |
+| POST | `/api/downloads` | `DownloadRequest`：`bvid`（必填）、`cid?`、`title?`、`author?`、`cover?`、`quality?`（同 `/api/play` 的扩展写法，缺省 `auto`）、`qn?`（优先于 `quality`） | 新建的 `DownloadJob`（立即返回，后台异步下载；进度通过 WS 广播） |
+| POST | `/api/downloads/cancel` | `{ "id": string }` | `DownloadsResponse`（取消进行中或排队中的任务；不存在或已结束返回 400） |
+| POST | `/api/downloads/retry` | `{ "id": string }` | `DownloadsResponse`（以原清晰度 / 自动偏好重建并启动任务） |
+| POST | `/api/downloads/remove` | `{ "id": string, "delete_file?": bool }` | `DownloadsResponse`（移除任务记录；`delete_file=true` 同时删除已落盘的成片文件） |
+| POST | `/api/downloads/reveal` | `{ "id"?: string }`（空体或空对象打开下载目录，带 `id` 则在资源管理器中定位到该任务文件或目录） | `{ "ok": bool, "dir"?: string, "error"?: string }` |
 | GET | `/api/related` | `bvid` | `{ items: [VideoCard] }` |
 | GET | `/api/comments` | `aid` 或 `bvid`（二选一） | `CommentsResponse` |
 | GET | `/api/state` | — | `StateSnapshot` |
@@ -68,7 +74,7 @@
 | DELETE | `/api/history` | — | `StateSnapshot` |
 | DELETE | `/api/history/item` | `bvid` | `StateSnapshot` |
 | GET | `/api/img` | `u`（白名单图片 URL）、`w`（默认 640）、`h`（默认 360） | `image/jpeg` |
-| GET | `/api/media` | `u`（白名单视频 URL）、`b`（可选，备用 CDN 直链，`\|` 分隔且各自 URL 编码）、`bv` / `cid` / `seg`（可选，直链过期时用于重新解析）、`qn`（可选，重新解析时沿用同一清晰度，默认 80）、请求头 `Range` 可选 | MP4 流（200 / 206） |
+| GET | `/api/media` | `u`（白名单视频 URL）、`b`（可选，备用 CDN 直链，`\|` 分隔且各自 URL 编码）、`bv` / `cid` / `seg`（可选，直链过期时用于重新解析）、`qn`（可选，重新解析时沿用同一清晰度，16–127，默认 80）、请求头 `Range` 可选 | MP4 流（200 / 206） |
 | GET | `/ws` | — | WebSocket 升级（见第 3 节） |
 | GET | 其他任意路径 | — | 前端静态资源（找不到回退 `index.html`） |
 
@@ -182,7 +188,23 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 `urls` 已重写为本地代理地址（`http://127.0.0.1:{port}/api/media?u=...&bv=...&seg=0&qn=80&cid=...&b=...`），可直接交给 `<video>` 播放；`segments` 为每段时长（秒）。`b` 为同一分段的备用 CDN 直链（`|` 分隔、各自 URL 编码），仅供媒体代理内部容错使用。
 
-清晰度参数：`quality` 支持 `auto`（默认，qn=80 让 B 站返回当前可得最高档）、`1080`（qn=80）、`720`（qn=64）、`480`（qn=32）、`360`（qn=16）；也可直接传 `qn=16/32/64/80`。`PlayInfo.quality` 与 `quality_label` 始终是**上游实际下发**的档位（例如匿名完整 PGC 剧集选 1080 也会被 B 站降为 360P），`accept_quality / accept_description` 给出当前稿件可选的档位列表，供前端生成清晰度菜单。DASH 兜底流会按期望 `qn` 选择不超过它的最高 AVC 档位（没有时取最接近的高档），并同步更新 `quality` 与标签。
+清晰度参数：`quality` 支持 `auto`（默认，qn=80 让 B 站返回当前可得最高档）、`1080`（qn=80）、`720`（qn=64）、`480`（qn=32）、`360`（qn=16）；v1.3 也接受扩展档位 `qn112` / `qn116` / `qn120` / `qn125` / `qn126` / `qn127`，以及别名 `HDR`（125）、`DV` / `DOLBY`（126）、`8K`（127）、`4K`（120）、`1080P60`（116）、`1080P+`（112）、`1080P`（80）、`720P`（64）、`480P`（32）、`360P`（16）；或直接传 `qn`（16–127，优先于 `quality`）。`PlayInfo.quality` 与 `quality_label` 始终是**上游实际下发**的档位（例如匿名完整 PGC 剧集选 1080 也会被 B 站降为 360P），`accept_quality / accept_description` 给出当前稿件可选的档位列表。DASH 兜底流会按期望 `qn` 选择不超过它的最高 AVC 档位（没有时取最接近的高档），并同步更新 `quality` 与标签。
+
+**完整清晰度目录（`qualities`）**：`/api/play` 返回前会额外用 PC 端元数据（`fnval=4048`，携带当前登录 Cookie）探测一次清晰度目录，与此次实际播放结果合并，得到 `QualityOption` 列表（按 `qn` 降序）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `qn` | u32 | B 站清晰度编号（16/32/64/80/112/116/120/125/126/127） |
+| `label` / `short` / `description` / `format_label` / `superscript` | string | 展示名、短名（360P / 720P / 1080P / 4K / HDR / 杜比视界 / 8K）、`accept_description`、`support_formats.new_description`、角标（如「高码率」「60帧」） |
+| `codecs` | string[] | 该档位可用编码（`avc1` / `hvc1` / `av01` / `dvh1`） |
+| `hdr` / `dolby_vision` / `eight_k` | bool | 是否 HDR 真彩 / 杜比视界 / 8K |
+| `playable` | bool | 当前登录态下能否直接播放（走现有单文件 MP4 / DASH 兜底） |
+| `downloadable` | bool | 当前登录态下能否下载此档（durl 单文件直下，或 DASH 视频流 + 音频流合并） |
+| `needs_merge` | bool | 下载是否需 ffmpeg 音视频合流（仅 DASH 提供该档位） |
+| `note` | string | 不可用原因或下载方式提示：「需登录」「需大会员」「需登录 · 大会员」「需 DASH 合流」「仅下载可用（DASH 合流）」等 |
+| `tags` | string[] | 徽标：`HDR` / `杜比视界` / `4K` / `8K` / `60帧` / `高码率` / `杜比音效` |
+
+`PlayInfo` 同时在顶层汇总：`qualities: QualityOption[]`、`hdr: bool`、`dolby_vision: bool`、`dolby_audio: bool`、`support_tags: string[]`。PGC 试看稿件的高档位若超出当前账号试看权限，会保留在目录中但 `playable/downloadable=false`、`note="需大会员"`（需要登录时含「需登录」），仅 `qn <= 实际 quality` 的档位可播可下。若元数据探测失败不影响正常播放，`qualities` 至少包含当前实际档位。
 
 解析顺序：
 
@@ -205,7 +227,27 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
   "size": 12345678,
   "accept_quality": [64],
   "accept_description": ["高清 720P"],
-  "logged_in": false
+  "logged_in": false,
+  "qualities": [
+    {
+      "qn": 125, "label": "真彩 HDR", "short": "HDR", "description": "真彩 HDR",
+      "format_label": "HDR 真彩", "superscript": "", "codecs": ["hvc1"],
+      "hdr": true, "dolby_vision": false, "eight_k": false,
+      "playable": false, "downloadable": false, "needs_merge": true,
+      "note": "需登录 · 大会员", "tags": ["HDR"]
+    },
+    {
+      "qn": 64, "label": "高清 720P", "short": "720P", "description": "高清 720P",
+      "format_label": "高清 720P", "superscript": "", "codecs": ["avc1"],
+      "hdr": false, "dolby_vision": false, "eight_k": false,
+      "playable": true, "downloadable": true, "needs_merge": false,
+      "note": "", "tags": []
+    }
+  ],
+  "hdr": true,
+  "dolby_vision": false,
+  "dolby_audio": false,
+  "support_tags": ["HDR"]
 }
 ```
 
@@ -236,11 +278,12 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
   "danmaku_scale": 1.0,
   "danmaku_speed": 1.0,
   "danmaku_density": "normal",
-  "danmaku_area": "full"
+  "danmaku_area": "full",
+  "download_dir": ""
 }
 ```
 
-  返回更新后的 `StateSnapshot`。`sessdata` 改变后会立即注入 B 站客户端。新字段在存储层统一归一化/钳制：`video_quality` 只认 `auto/1080/720/480/360`（`1080p` 等写法归一，非法值回落 `auto`）；`danmaku_opacity` 钳制到 0.3–1.0、`danmaku_scale` 0.7–1.6、`danmaku_speed` 0.5–2.0（`NaN`/非有限值回落默认）；`danmaku_density` 只认 `sparse/normal/dense`（其余回落 `normal`）；`danmaku_area` 只认 `full/half`（其余回落 `full`）。
+  返回更新后的 `StateSnapshot`。`sessdata` 改变后会立即注入 B 站客户端。新字段在存储层统一归一化/钳制：`video_quality` 支持 `auto/1080/720/480/360` 及扩展档位（`qn125`/`qn126`/`qn120`/`qn116`/`qn112`/`136`/`HDR`/`DV`/`4K`/`1080P60`/`1080P+`/`8K` 等，`1080p` 等写法归一，非法值回落 `auto`）；`danmaku_opacity` 钳制到 0.3–1.0、`danmaku_scale` 0.7–1.6、`danmaku_speed` 0.5–2.0（`NaN`/非有限值回落默认）；`danmaku_density` 只认 `sparse/normal/dense`（其余回落 `normal`）；`danmaku_area` 只认 `full/half`（其余回落 `full`）；`download_dir` 去除首尾空白并截断到最多 260 个字符（空字符串表示恢复默认 `<data_dir>/downloads`）。新任务创建时会把解析后的实际下载目录写入 `DownloadJob.dir` 并固定下来，后续改设置只影响新任务；如目录无法创建，任务会以明确错误结束。
 
 - `POST /api/favorites`：`favorited=false` 表示取消收藏；`video.bvid` 为空时直接返回当前快照。
 - `POST /api/progress`：`progress` 小于 0.5 秒的记录由调用方过滤；服务端按 `bvid` 合并历史并更新 `watched_at`。
@@ -257,6 +300,50 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 - 白名单域名校验（`u`、`b` 中每个地址都要通过，非白名单地址被忽略；全部非法时返回 `400 { "error": "不支持的媒体地址" }`）；把浏览器请求的 `Range` 原样发给上游，透传 `206 Partial Content` 与 `Content-Range / Content-Length / Accept-Ranges / Content-Type / ETag / Last-Modified`，流式转发不落盘。
 - 容错链：先试 `u`，失败再依次试 `b` 中的备用 CDN；全部失败且带 `bv` + `seg` 时调用后端按同一 `qn`（缺省 80）重新解析播放地址（`bvid` + `cid` + 分段序号 + `qn`）再试一次；仍失败返回首个错误。后台上游请求使用独立的媒体客户端（连接超时 10s、空闲读取超时 30s、无总超时）并携带 `Accept-Encoding: identity`。
 - 上游未返回 `206` 时按 `200` 返回。`Cache-Control: no-store`。
+- `qn` 参数沿用请求时的清晰度编号（16–127），直链过期重解析时不会把高清播放降回 80。
+
+### 2.9 视频下载：`/api/downloads*`
+
+**能力**：把 B 站视频保存到本地磁盘。由 `src/download.rs` 的 `DownloadManager` 管理，任务队列持久化在 `<data_dir>/downloads.json`（应用重启后仍在；启动时仍处于 queued/resolving/downloading/merging 的任务会被标记为 `error` 并提示中断，可点重试）。默认保存目录 `<data_dir>/downloads`（可在设置中用 `download_dir` 修改）。
+
+**清晰度与取流**：`POST /api/downloads` 的 `quality` / `qn` 与 `/api/play` 用同一套写法；`auto` 会通过 `download_plan` 在当前登录态可得的视频流（durl 单文件或 DASH 视频流）里选清晰度最高的一档：
+- **单文件直下**：`durl`（MP4）直接流式下载到 `<成片名>.part` 后改名为 `.mp4`；支持 `Range` 续传（取消或失败后重试会从已下载字节继续）。
+- **DASH 音视频合流**：分别下载最佳视频流（按目标 `qn` 优先原档，缺失时降级到不高于目标的最高档）与最佳音频流（普通 AAC 优先，其次杜比/无损音轨），保存为 `.video.part` / `.audio.part`；随后调用 ffmpeg 合流：先 `-c copy -movflags +faststart` 无损封装，失败时回退为 `-c:v copy -c:a aac`（视频不重编码、音频转 AAC）。合流成功后才生成最终 `.mp4` 并清理临时文件。未检测到 ffmpeg 时，`needs_merge` 的档位不能下载（`downloadable=false`，`note` 注明需要 ffmpeg / 合流），单文件档位不受影响。
+- 成片文件名：`{清理后的标题}-{bvid}-{qn短名}.mp4`（如 `标题-BV1xx-720P.mp4`），同名自动追加序号；标题与 BV/CID 为空时创建任务后由后端补全视频详情。
+
+**`DownloadJob` 字段**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | string | 任务 ID（`dl-…`） |
+| `bvid` / `cid` | string / u64 | 视频标识（`cid=0` 时自动补全） |
+| `title` / `author` / `cover` | string | 视频信息（缺省时自动从详情补全） |
+| `dir` | string | 任务创建时选定的保存目录（重试时刷新为当前设置） |
+| `qn` / `quality_label` | u32 / string | 实际下载的清晰度编号与展示名（如「高清 720P」「真彩 HDR」） |
+| `status` | string | `queued` 排队 / `resolving` 解析地址 / `downloading` 下载中 / `merging` 合流中 / `done` 已完成 / `error` 失败 / `canceled` 已取消 |
+| `phase` | string | 当前阶段中文说明（解析播放地址… / 下载视频流… / 下载音频流… / ffmpeg 合流中… / 已完成 / 已取消…） |
+| `progress` | f64 | 总进度 0.0–1.0（单文件按字节；DASH 把视频流、音频流、合流阶段分别映射到 0–1；合流中为 0.97 左右） |
+| `downloaded` / `total` | u64 | 已下载字节 / 总字节；完成后按磁盘上的成片文件大小回填（DASH 合流后显示的是最终 MP4 大小） |
+| `speed` | u64 | 实时速度（字节/秒），完成、取消、失败时归零 |
+| `file_name` / `file_path` | string | 成片文件名与绝对路径（完成后填充） |
+| `error` / `note` | string | 失败原因 / 额外说明（如合流回退、试看提示） |
+| `auto` / `needs_merge` | bool | 是否自动清晰度；是否走了 DASH 合流 |
+| `hdr` / `dolby_vision` | bool | 该任务清晰度对应的 HDR / 杜比视界标记 |
+| `created_at` / `updated_at` | u64 | Unix 时间戳（秒） |
+
+**`DownloadsResponse`**：`{ items: DownloadJob[], dir: string, ffmpeg: bool, active: usize }`（`items` 按创建时间倒序，`dir` 为当前生效下载目录，`ffmpeg` 表示是否找到可用的 ffmpeg，`active` 为进行中任务数）。
+
+**动作接口**：
+- `POST /api/downloads/cancel` `{ "id": "..." }`：只能取消 queued/resolving/downloading/merging 的任务；取消后状态为 `canceled`，保留 `.part` 片段，`note` 说明保留片段可重试续传。
+- `POST /api/downloads/retry` `{ "id": "..." }`：失败 / 取消的任务重置为 `queued` 并以当前下载目录重新排队，已完成的返回 400；进行中的返回 400。
+- `POST /api/downloads/remove` `{ "id": "...", "delete_file": false }`：移除任务记录（进行中的返回 400）；`delete_file=true` 时同时删除该任务成片与临时片段（只允许删除位于任务 `dir`、当前下载目录或默认下载目录内的路径）。
+- `POST /api/downloads/reveal` `{ "id": "..." }`（`id` 可省略）：在系统资源管理器中打开下载目录；带 `id` 且成片存在时定位并选中该文件。返回 `{ "ok": bool, "dir"?: string, "error"?: string }`（失败也返回 200，检查 `ok`）。
+
+**实时进度**：任务状态变化时，后端通过 `/ws` 向所有连接广播：
+```json
+{ "type": "downloads", "items": [DownloadJob, ...], "dir": "D:\\...\\downloads", "ffmpeg": true, "active": 1 }
+```
+高频更新（下载循环每约 300ms 或状态切换时）节流广播；CPUI 原生壳另外通过内部 `UiEvent::Downloads` 通道刷新下载管理页。
 
 ---
 
@@ -268,20 +355,22 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 - **CPUI → 舞台**：CPUI 直接调用后端 `hub.send(json)`，Hub 把消息广播给所有 WS 连接。
 - **舞台 → CPUI**：任意 WS 客户端发来的合法 JSON 帧都会作为 `UiEvent::Stage(Value)` 转给 CPUI 处理；CPUI 忽略不认识的类型。
+- **独立网页版**：`?standalone=1` 不参与舞台握手（不发 `stage_ready`、不接收 CPUI 路由），但会额外建立一个轻量 WS 连接，只监听广播的 `downloads` 消息来刷新下载面板与下载管理页；其余数据仍走 REST。
 - **连接边界通知**：Hub 维护客户端数量；`0 → 1` 时通知 CPUI `StageConnected`，`1 → 0` 时通知 `StageDisconnected`。多开独立网页版或调试探针短暂接入/断开不会把真实舞台误判为离线。
 
 ### 3.1 CPUI → 舞台
 
 | `type` | 字段 | 说明 |
 | --- | --- | --- |
-| `settings` | `settings: { stage_quality?, auto_rotate?, danmaku?, video_quality?, danmaku_opacity?, danmaku_scale?, danmaku_speed?, danmaku_density?, danmaku_area? }` | 更新舞台渲染画质/自动旋转/视频清晰度/弹幕开关与弹幕外观设置（字段可缺省，缺失字段保持不变）；`video_quality` 变化且舞台正在放映厅时，舞台会按当前进度重载当前视频 |
+| `settings` | `settings: { stage_quality?, auto_rotate?, danmaku?, video_quality?, danmaku_opacity?, danmaku_scale?, danmaku_speed?, danmaku_density?, danmaku_area?, download_dir? }` | 更新舞台渲染画质/自动旋转/视频清晰度/弹幕开关与弹幕外观设置/下载目录（字段可缺省，缺失字段保持不变）；`video_quality` 变化且舞台正在放映厅时，舞台会按当前进度重载当前视频；`download_dir` 用于下载弹层显示默认保存目录 |
 | `route` | `route: "explore"`, `category?: string` | 切回星轨画廊；`category` 为分区 id（缺省用当前分区） |
 | `open_video` | `bvid`, `video: VideoCard`, `resume?: number`, `autoplay?: bool` | 在放映厅打开视频；`resume` 为续播秒数，`autoplay` 默认 true |
 | `command` | `action: "toggle_play"` | 在放映厅内切换播放/暂停；若舞台停留在探索模式但有 `currentCard`，则以 `resume` 重新进入放映厅 |
 | `command` | `action: "pause"` | 暂停当前视频 |
 | `command` | `action: "seek"`, `value: number` | 跳到第 `value` 秒（放映厅内 `cinema.seek`；探索模式有当前卡片时以该秒数进入且不自动播放） |
 | `command` | `action: "set_favorite"`, `value: boolean` | 更新舞台当前视频的 ♥ 状态（由舞台持久化并回发 `favorite_changed`） |
-| `layout` | `immersive: boolean` | 由 CPUI 主导的沉浸布局切换（例如顶栏「沉浸 3D」按钮） |
+| `layout` | `immersive: boolean` | 由 CPUI 主导的舞台布局切换：沉浸模式或真全屏时为 `true`（舞台窗口铺满主窗口客户区 / 整屏），退出二者后为 `false` |
+| `fullscreen` | `on: boolean` | 由 CPUI 主导的真全屏状态同步（v1.3）：舞台据此切换画面内的「退出全屏」按钮与 `html.fs-shell` 样式；`stage_ready` 时 CPUI 也会补发一次当前状态 |
 
 ### 3.2 舞台 → CPUI
 
@@ -293,6 +382,7 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 | `playback` | `bvid`, `video?`, `playing`, `time`, `duration`, `quality`, `error`, `ended` | 播放状态回传；播放中约 380ms 节流，关键事件立即发送。`bvid` 变化表示自动连播切换 |
 | `favorite_changed` | `bvid`, `favorited`, `video: VideoCard` | 舞台内点 ♥ 后发送；舞台自己已调用 `POST /api/favorites` 持久化 |
 | `request_immersive` | `value: boolean` | 舞台右上角「沉浸 / 退出沉浸」按钮请求 CPUI 切换沉浸布局（CPUI 会回发 `layout`） |
+| `request_fullscreen` | `value: boolean` | 舞台内按 `F` 或点全屏按钮请求 CPUI 切换真全屏（CPUI 回发 `fullscreen` 与 `layout`） |
 | `toast` | `message`, `tone: "info" \| "error"` | 舞台提示消息（如自动播放被拦截、收藏保存失败、刷新失败沿用缓存） |
 | `open_video_failed` | `bvid`, `error` | 打开或播放失败；CPUI 根据队列决定是否跳过 |
 
@@ -302,16 +392,21 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 // CPUI → 舞台：打开视频并从第 30 秒续播
 {"type":"open_video","bvid":"BV1ZfSszkEgj","video":{"bvid":"BV1ZfSszkEgj","title":"...","author":"...","duration":299},"resume":30,"autoplay":true}
 
-// CPUI → 舞台：暂停 / 跳转 / 收藏 / 沉浸
+// CPUI → 舞台：暂停 / 跳转 / 收藏 / 沉浸 / 真全屏
 {"type":"command","action":"pause"}
 {"type":"command","action":"seek","value":12.5}
 {"type":"command","action":"set_favorite","value":true}
 {"type":"layout","immersive":true}
+{"type":"fullscreen","on":true}
 
-// 舞台 → CPUI：播放状态与舞台侧路由变化
+// 舞台 → CPUI：播放状态、舞台侧路由变化与真全屏请求
 {"type":"playback","bvid":"BV1ZfSszkEgj","playing":true,"time":8.8,"duration":299.5,"quality":"高清 720P","error":"","ended":false}
 {"type":"stage_route","route":"watch","video":{"bvid":"BV1ZfSszkEgj"},"resume":0,"category":"popular"}
 {"type":"favorite_changed","bvid":"BV1ZfSszkEgj","favorited":true,"video":{"bvid":"BV1ZfSszkEgj"}}
+{"type":"request_fullscreen","value":true}
+
+// 后端 → 所有连接（含独立网页版的轻量事件连接）：下载队列广播
+{"type":"downloads","items":[DownloadJob],"dir":"D:\\...\\downloads","ffmpeg":true,"active":1}
 ```
 
-> 说明：`stage_ready` 是舞台连接后的握手；独立网页版（`?standalone=1`）不建立 WebSocket，只走 REST。若自行用脚本连接 `/ws`，可收到 CPUI 广播的消息，发送的 JSON 也会被转给 CPUI（请只发送上述舞台侧类型，避免干扰界面状态）。
+> 说明：`stage_ready` 是舞台连接后的握手；独立网页版（`?standalone=1`）只建立用于接收 `downloads` 广播的轻量 WS，不发舞台消息。若自行用脚本连接 `/ws`，可收到 CPUI 广播的消息与 `downloads` 广播，发送的 JSON 也会被转给 CPUI（请只发送上述舞台侧类型，避免干扰界面状态）。

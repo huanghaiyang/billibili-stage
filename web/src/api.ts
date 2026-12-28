@@ -1,6 +1,9 @@
 import type {
   CategoryGroup,
   CommentsResponse,
+  DownloadJob,
+  DownloadRequest,
+  DownloadsResponse,
   FeedResponse,
   PlayInfo,
   RelatedResponse,
@@ -100,6 +103,17 @@ export const api = {
   clearHistory: () => request<StateSnapshot>("/api/history", { method: "DELETE" }, 10000),
   removeHistoryItem: (bvid: string) =>
     request<StateSnapshot>(`/api/history/item?bvid=${encodeURIComponent(bvid)}`, { method: "DELETE" }, 10000),
+  downloads: () => request<DownloadsResponse>("/api/downloads", undefined, 12000),
+  startDownload: (req: DownloadRequest) =>
+    request<DownloadJob>("/api/downloads", jsonBody("POST", req), 30000),
+  cancelDownload: (id: string) =>
+    request<DownloadsResponse>("/api/downloads/cancel", jsonBody("POST", { id }), 12000),
+  retryDownload: (id: string) =>
+    request<DownloadsResponse>("/api/downloads/retry", jsonBody("POST", { id }), 12000),
+  removeDownload: (id: string, deleteFile = false) =>
+    request<DownloadsResponse>("/api/downloads/remove", jsonBody("POST", { id, delete_file: deleteFile }), 12000),
+  revealDownload: (id?: string) =>
+    request<{ ok: boolean; dir?: string; error?: string }>("/api/downloads/reveal", jsonBody("POST", { id }), 8000),
 };
 
 export type WsStatus = "connecting" | "open" | "closed";

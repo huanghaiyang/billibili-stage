@@ -189,14 +189,15 @@ impl Store {
                 s.volume = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.85 };
             }
             if let Some(v) = patch.video_quality {
-                s.video_quality = match v.trim().to_ascii_lowercase().as_str() {
-                    "1080" | "1080p" => "1080",
-                    "720" | "720p" => "720",
-                    "480" | "480p" => "480",
-                    "360" | "360p" => "360",
-                    _ => "auto",
-                }
-                .into();
+                let raw = v.trim().to_ascii_lowercase();
+                s.video_quality = if raw.is_empty() || raw == "auto" {
+                    "auto".into()
+                } else {
+                    match crate::protocol::parse_quality_pref(&raw) {
+                        Some(qn) => crate::protocol::quality_pref_for_qn(qn),
+                        None => "auto".into(),
+                    }
+                };
             }
             if let Some(v) = patch.danmaku_opacity {
                 s.danmaku_opacity = if v.is_finite() { v.clamp(0.3, 1.0) } else { 0.85 };
@@ -221,6 +222,14 @@ impl Store {
                     _ => "full",
                 }
                 .into();
+            }
+            if let Some(v) = patch.download_dir {
+                let v = v.trim();
+                s.download_dir = if v.chars().count() > 260 {
+                    v.chars().take(260).collect()
+                } else {
+                    v.to_string()
+                };
             }
             inner.clone()
         };
@@ -388,6 +397,7 @@ mod tests {
                 danmaku_speed: Some(0.1),
                 danmaku_density: Some("DENSE".into()),
                 danmaku_area: Some("HALF".into()),
+                download_dir: Some("  D:\\Videos\\BiliStage  ".into()),
             })
             .await;
         assert_eq!(s.sessdata, "abc123");
@@ -401,10 +411,17 @@ mod tests {
         assert_eq!(s.danmaku_speed, 0.5);
         assert_eq!(s.danmaku_density, "dense");
         assert_eq!(s.danmaku_area, "half");
+        assert_eq!(s.download_dir, "D:\\Videos\\BiliStage");
+        // 扩展清晰度偏好：HDR 保存为 qn125，再次解析仍是 125
+        let s = store
+            .patch_settings(SettingsPatch { video_quality: Some("HDR".into()), ..Default::default() })
+            .await;
+        assert_eq!(s.video_quality, "qn125");
+        assert_eq!(crate::protocol::parse_quality_pref(&s.video_quality), Some(125));
         // 非法枚举值回落到默认；NaN 不会破坏 JSON
         let s = store
             .patch_settings(SettingsPatch {
-                video_quality: Some("8k".into()),
+                video_quality: Some("bogus".into()),
                 danmaku_opacity: Some(f64::NAN),
                 danmaku_density: Some("ultra".into()),
                 danmaku_area: Some("left".into()),

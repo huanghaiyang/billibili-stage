@@ -205,6 +205,7 @@ fn run_gui(data_dir: PathBuf) -> anyhow::Result<()> {
                     UiEvent::Stage(v) => Msg::Stage(v),
                     UiEvent::StageConnected => Msg::StageConnected,
                     UiEvent::StageDisconnected => Msg::StageDisconnected,
+                    UiEvent::Downloads(v) => Msg::Downloads(v),
                 };
                 let _ = forward_tx.send(msg);
                 if let Some(w) = forward_slot.lock().ok().and_then(|g| g.clone()) {

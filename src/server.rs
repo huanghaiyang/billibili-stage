@@ -22,7 +22,10 @@ use tower_http::cors::CorsLayer;
 
 use crate::backend::{APP_VERSION, Backend, UiEvent};
 use crate::bili::BiliError;
-use crate::protocol::{FavoriteRequest, ProgressRequest, SettingsPatch, category_groups};
+use crate::protocol::{
+    DownloadJob, DownloadRequest, DownloadsResponse, FavoriteRequest, ProgressRequest,
+    SettingsPatch, category_groups,
+};
 use crate::store::is_allowed_host;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
@@ -76,6 +79,11 @@ fn router(backend: Arc<Backend>) -> Router {
         .route("/api/history/item", delete(api_history_remove))
         .route("/api/img", get(api_img))
         .route("/api/media", get(api_media))
+        .route("/api/downloads", get(api_downloads).post(api_downloads_start))
+        .route("/api/downloads/cancel", post(api_download_cancel))
+        .route("/api/downloads/retry", post(api_download_retry))
+        .route("/api/downloads/remove", post(api_download_remove))
+        .route("/api/downloads/reveal", post(api_download_reveal))
         .route("/ws", get(ws_upgrade))
         .fallback(get(static_handler))
         .layer(CorsLayer::permissive())
@@ -189,7 +197,7 @@ async fn api_play(
         return Err(AppError::bad("缺少 bvid"));
     }
     let effective_qn = if let Some(qn) = q.qn {
-        if qn == 0 { 80 } else { qn.min(120) }
+        if qn == 0 { 80 } else { qn.min(127) }
     } else {
         match q.quality.as_deref() {
             None => 80,
@@ -245,7 +253,77 @@ async fn api_settings_post(
     Json(patch): Json<SettingsPatch>,
 ) -> Json<crate::protocol::StateSnapshot> {
     let _ = b.patch_settings(patch).await;
+    b.push_downloads(true).await;
     Json(b.state_snapshot().await)
+}
+
+// ---------------------------------------------------------------------------
+// 本地视频下载
+// ---------------------------------------------------------------------------
+
+async fn api_downloads(State(b): State<Arc<Backend>>) -> Json<DownloadsResponse> {
+    Json(b.downloads_snapshot().await)
+}
+
+async fn api_downloads_start(
+    State(b): State<Arc<Backend>>,
+    Json(req): Json<DownloadRequest>,
+) -> ApiResult<DownloadJob> {
+    let job = b.start_download(req).await.map_err(AppError::bad)?;
+    Ok(Json(job))
+}
+
+#[derive(Deserialize)]
+struct DownloadIdBody {
+    id: String,
+    #[serde(default)]
+    delete_file: bool,
+}
+
+async fn api_download_cancel(
+    State(b): State<Arc<Backend>>,
+    Json(body): Json<DownloadIdBody>,
+) -> ApiResult<DownloadsResponse> {
+    if !b.cancel_download(body.id.trim()) {
+        return Err(AppError::bad("任务不存在或已结束"));
+    }
+    b.push_downloads(true).await;
+    Ok(Json(b.downloads_snapshot().await))
+}
+
+async fn api_download_retry(
+    State(b): State<Arc<Backend>>,
+    Json(body): Json<DownloadIdBody>,
+) -> ApiResult<DownloadsResponse> {
+    b.retry_download(body.id.trim()).await.map_err(AppError::bad)?;
+    Ok(Json(b.downloads_snapshot().await))
+}
+
+async fn api_download_remove(
+    State(b): State<Arc<Backend>>,
+    Json(body): Json<DownloadIdBody>,
+) -> ApiResult<DownloadsResponse> {
+    b.remove_download(body.id.trim(), body.delete_file)
+        .await
+        .map_err(AppError::bad)?;
+    b.push_downloads(true).await;
+    Ok(Json(b.downloads_snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct RevealBody {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn api_download_reveal(
+    State(b): State<Arc<Backend>>,
+    Json(body): Json<RevealBody>,
+) -> Json<Value> {
+    match b.reveal_download(body.id.as_deref()).await {
+        Ok(dir) => Json(json!({"ok": true, "dir": dir})),
+        Err(e) => Json(json!({"ok": false, "error": e})),
+    }
 }
 
 async fn api_favorites(
@@ -394,7 +472,7 @@ async fn api_media(
             let mut retry: Vec<String> = Vec::new();
             if let (Some(bv), Some(seg)) = (q.bv.as_deref(), q.seg) {
                 if !bv.is_empty() {
-                    let refresh_qn = q.qn.unwrap_or(80).clamp(16, 120);
+                    let refresh_qn = q.qn.unwrap_or(80).clamp(16, 127);
                     if let Ok(fresh) = b
                         .refresh_media_sources(bv, q.cid.unwrap_or(0), seg, refresh_qn)
                         .await

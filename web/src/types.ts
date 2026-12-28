@@ -59,6 +59,25 @@ export interface VideoDetail {
   fetched_at: number;
 }
 
+/** 单个清晰度档位（与 Rust `QualityOption` 对应）：包含当前账号是否可播/可下与 HDR 等徽标。 */
+export interface QualityOption {
+  qn: number;
+  label: string;
+  short: string;
+  description: string;
+  format_label: string;
+  superscript: string;
+  codecs: string[];
+  hdr: boolean;
+  dolby_vision: boolean;
+  eight_k: boolean;
+  playable: boolean;
+  downloadable: boolean;
+  needs_merge: boolean;
+  note: string;
+  tags: string[];
+}
+
 export interface PlayInfo {
   bvid: string;
   cid: number;
@@ -72,6 +91,57 @@ export interface PlayInfo {
   accept_quality: number[];
   accept_description: string[];
   logged_in: boolean;
+  qualities?: QualityOption[];
+  hdr?: boolean;
+  dolby_vision?: boolean;
+  dolby_audio?: boolean;
+  support_tags?: string[];
+}
+
+export type DownloadStatus = "queued" | "resolving" | "downloading" | "merging" | "done" | "error" | "canceled";
+
+export interface DownloadJob {
+  id: string;
+  bvid: string;
+  cid: number;
+  title: string;
+  author: string;
+  cover: string;
+  qn: number;
+  quality_label: string;
+  status: DownloadStatus;
+  phase: string;
+  progress: number;
+  downloaded: number;
+  total: number;
+  speed: number;
+  file_name: string;
+  file_path: string;
+  error: string;
+  note: string;
+  auto: boolean;
+  needs_merge: boolean;
+  hdr: boolean;
+  dolby_vision: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DownloadsResponse {
+  items: DownloadJob[];
+  dir: string;
+  ffmpeg: boolean;
+  active: number;
+}
+
+export interface DownloadRequest {
+  bvid: string;
+  cid?: number;
+  title?: string;
+  author?: string;
+  cover?: string;
+  quality?: string;
+  qn?: number;
 }
 
 export interface CommentItem {
@@ -114,11 +184,12 @@ export interface PublicSettings {
   danmaku_speed: number;
   danmaku_density: string;
   danmaku_area: string;
+  download_dir: string;
 }
 
-/** 视频清晰度偏好（与 Rust 端 parse_quality_pref 对应；auto 由 B 站返回当前可得的最高档）。 */
+/** 视频清晰度偏好（与 Rust 端 parse_quality_pref 对应；auto 由 B 站返回当前可得的最高档；扩展档位用 qn<数字> 保存）。 */
 export const VIDEO_QUALITIES = ["auto", "1080", "720", "480", "360"] as const;
-export type VideoQualityPref = (typeof VIDEO_QUALITIES)[number];
+export type VideoQualityPref = string;
 
 export function normalizeQualityPref(raw: string | undefined | null): VideoQualityPref {
   const v = String(raw ?? "").trim().toLowerCase();
@@ -126,16 +197,62 @@ export function normalizeQualityPref(raw: string | undefined | null): VideoQuali
   if (v === "720" || v === "720p") return "720";
   if (v === "480" || v === "480p") return "480";
   if (v === "360" || v === "360p") return "360";
+  if (v === "1080p+" || v === "1080plus" || v === "112") return "qn112";
+  if (v === "1080p60" || v === "60fps" || v === "116") return "qn116";
+  if (v === "4k" || v === "120") return "qn120";
+  if (v === "hdr" || v === "125") return "qn125";
+  if (v === "dolby" || v === "dolbyvision" || v === "126") return "qn126";
+  if (v === "8k" || v === "127") return "qn127";
+  if (/^qn(16|32|64|80|112|116|120|125|126|127)$/.test(v)) return v;
   return "auto";
 }
 
-/** B 站 qn 档位 → 偏好 slug */
+/** 设置页 5 档快捷按钮：扩展清晰度偏好（qn125 等）映射到「1080」高亮，不丢失真实偏好。 */
 export function qualitySlugForQn(qn: number): VideoQualityPref | null {
-  if (qn === 80 || qn === 112 || qn === 116 || qn === 120) return "1080";
+  if (qn === 80 || qn === 112 || qn === 116 || qn === 120 || qn === 125 || qn === 126 || qn === 127) return "1080";
   if (qn === 64) return "720";
   if (qn === 32) return "480";
   if (qn === 16) return "360";
   return null;
+}
+
+/** qn → 设置中保存的清晰度偏好。 */
+export function qualityPrefForQn(qn: number): string {
+  if (qn === 16) return "360";
+  if (qn === 32) return "480";
+  if (qn === 64) return "720";
+  if (qn === 80) return "1080";
+  return `qn${qn}`;
+}
+
+/** qn → 清晰的短标签（用于下载任务名与徽标）。 */
+export function qualityShortForQn(qn: number): string {
+  const map: Record<number, string> = {
+    16: "360P",
+    32: "480P",
+    64: "720P",
+    80: "1080P",
+    112: "1080P+",
+    116: "1080P60",
+    120: "4K",
+    125: "HDR",
+    126: "杜比视界",
+    127: "8K",
+  };
+  return map[qn] ?? `qn${qn}`;
+}
+
+export function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  if (n >= 1024) return (n / 1024).toFixed(0) + " KB";
+  return `${Math.round(n)} B`;
+}
+
+export function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "";
+  return formatBytes(bps) + "/s";
 }
 
 export type DanmakuDensity = "sparse" | "normal" | "dense";
@@ -204,6 +321,7 @@ export interface SettingsPatch {
   danmaku_speed?: number;
   danmaku_density?: string;
   danmaku_area?: string;
+  download_dir?: string;
 }
 
 export interface SubCategory {

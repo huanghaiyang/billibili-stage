@@ -11,8 +11,8 @@ use tokio::runtime::Handle;
 
 use crate::backend::Backend;
 use crate::protocol::{
-    AccountInfo, FeedResponse, HistoryItem, SearchResponse, SettingsPatch, StateSnapshot,
-    VideoCard, category_info,
+    AccountInfo, DownloadRequest, DownloadsResponse, FeedResponse, HistoryItem, SearchResponse,
+    SettingsPatch, StateSnapshot, VideoCard, category_info,
 };
 use crate::stage::{StageController, open_in_browser};
 use crate::util::now_ts;
@@ -24,6 +24,7 @@ pub enum Route {
     Search,
     Favorites,
     History,
+    Downloads,
     Settings,
 }
 
@@ -56,6 +57,7 @@ pub enum Msg {
     Account(AccountInfo),
     FavoritesRefreshed(Vec<VideoCard>),
     HistoryRefreshed(Vec<HistoryItem>),
+    Downloads(DownloadsResponse),
     Stage(Value),
     StageConnected,
     StageDisconnected,
@@ -85,6 +87,16 @@ pub struct BiliApp {
     /// 侧栏当前展开二级分区列表的主分区 rid。
     pub zone_expanded: Option<u32>,
     pub immersive: bool,
+    /// 原生窗口真全屏（CPUI `ui.set_fullscreen`）。
+    pub fullscreen: bool,
+    /// 下一帧 CPUI 绘制前需要应用的全屏状态。
+    pub pending_fullscreen: Option<bool>,
+
+    // 下载
+    pub downloads: DownloadsResponse,
+    pub pref_download_dir: String,
+    pub dl_dir_input: String,
+    pub confirm_delete_dl: Option<String>,
 
     // 舞台连接
     pub stage_connected: bool,
@@ -175,6 +187,7 @@ impl BiliApp {
         let pref_danmaku_speed = persisted.settings.danmaku_speed;
         let pref_danmaku_density = persisted.settings.danmaku_density.clone();
         let pref_danmaku_area = persisted.settings.danmaku_area.clone();
+        let pref_download_dir = persisted.settings.download_dir.clone();
         let sess = persisted.settings.sessdata.trim();
         let sessdata_set = !sess.is_empty();
         let sessdata_tail = if sess.len() > 6 {
@@ -196,6 +209,12 @@ impl BiliApp {
             // 默认展开「动画」组，进入客户端就能看到二级分区入口
             zone_expanded: Some(1),
             immersive: false,
+            fullscreen: false,
+            pending_fullscreen: None,
+            downloads: DownloadsResponse::default(),
+            dl_dir_input: pref_download_dir.clone(),
+            pref_download_dir,
+            confirm_delete_dl: None,
             stage_connected: false,
             stage_ready: false,
             pending_open: None,
@@ -242,7 +261,7 @@ impl BiliApp {
 
     /// 可选启动深链（主要用于 QA / 截图 / 快速直达某个原生页面）：
     /// `BILISTAGE_START_CATEGORY=<category id>` 直接进入指定主分区或二级分区（如 `sub-24`、`sports`），
-    /// `BILISTAGE_START_ROUTE=explore|watch|search|favorites|history|settings`，
+    /// `BILISTAGE_START_ROUTE=explore|watch|search|favorites|history|downloads|settings`，
     /// 配合 `BILISTAGE_START_QUERY=<关键词>` 可在启动时直接停在搜索结果页。
     fn apply_start_route_env(&mut self) {
         if let Ok(cat) = std::env::var("BILISTAGE_START_CATEGORY") {
@@ -283,6 +302,10 @@ impl BiliApp {
             "settings" => {
                 self.route = Route::Settings;
                 self.nav_sel = Route::Settings;
+            }
+            "downloads" => {
+                self.route = Route::Downloads;
+                self.nav_sel = Route::Downloads;
             }
             "watch" => {
                 self.route = Route::Watch;
@@ -325,6 +348,7 @@ impl BiliApp {
         });
         let category = self.category.clone();
         self.load_feed(&category, false);
+        self.refresh_downloads();
         if self.route == Route::Search && !self.search_keyword.is_empty() {
             let kw = self.search_keyword.clone();
             self.run_search(kw, 1);
@@ -393,6 +417,9 @@ impl BiliApp {
                 self.history = hist;
                 self.last_history_refresh = Instant::now();
             }
+            Msg::Downloads(resp) => {
+                self.downloads = resp;
+            }
             Msg::Stage(v) => self.handle_stage_event(v),
             Msg::StageConnected => {
                 self.stage_connected = true;
@@ -409,6 +436,12 @@ impl BiliApp {
                 if self.immersive {
                     self.set_immersive(false);
                 }
+                if self.fullscreen {
+                    self.fullscreen = false;
+                    self.pending_fullscreen = Some(false);
+                    self.stage.write_layout(false);
+                }
+                self.confirm_delete_dl = None;
                 self.sync_stage_visibility();
             }
             Msg::Cover { key, bitmap } => {
@@ -435,6 +468,10 @@ impl BiliApp {
         self.pref_danmaku_speed = snap.settings.danmaku_speed;
         self.pref_danmaku_density = snap.settings.danmaku_density;
         self.pref_danmaku_area = snap.settings.danmaku_area;
+        self.pref_download_dir = snap.settings.download_dir;
+        if self.dl_dir_input.trim() != self.pref_download_dir.trim() {
+            self.dl_dir_input = self.pref_download_dir.clone();
+        }
         self.sessdata_set = snap.settings.sessdata_set;
         self.sessdata_tail = snap.settings.sessdata_tail;
         if !snap.data_dir.is_empty() {
@@ -470,8 +507,14 @@ impl BiliApp {
                     "danmaku_speed": self.pref_danmaku_speed,
                     "danmaku_density": self.pref_danmaku_density,
                     "danmaku_area": self.pref_danmaku_area,
+                    "download_dir": self.pref_download_dir,
                 }
             }));
+        }
+        if self.stage_ready {
+            self.backend
+                .hub
+                .send(&json!({"type": "fullscreen", "on": self.fullscreen}));
         }
     }
 
@@ -591,14 +634,20 @@ impl BiliApp {
     // 导航
     // ------------------------------------------------------------------
 
-    fn exit_immersive(&mut self) {
+    pub fn exit_immersive(&mut self) {
+        if self.fullscreen {
+            self.set_fullscreen(false);
+        }
         if self.immersive {
             self.set_immersive(false);
         }
     }
 
     fn pause_for_hidden_stage(&mut self) {
-        if matches!(self.route, Route::Search | Route::Favorites | Route::History | Route::Settings) {
+        if matches!(
+            self.route,
+            Route::Search | Route::Favorites | Route::History | Route::Downloads | Route::Settings
+        ) {
             if let Some(np) = &mut self.now_playing {
                 if np.playing {
                     np.playing = false;
@@ -646,6 +695,15 @@ impl BiliApp {
                 self.spawn_snapshot();
                 self.sync_stage_visibility();
             }
+            Route::Downloads => {
+                self.route = Route::Downloads;
+                self.nav_sel = Route::Downloads;
+                self.exit_immersive();
+                self.pause_for_hidden_stage();
+                self.confirm_delete_dl = None;
+                self.refresh_downloads();
+                self.sync_stage_visibility();
+            }
             Route::Settings => {
                 self.route = Route::Settings;
                 self.nav_sel = Route::Settings;
@@ -685,7 +743,10 @@ impl BiliApp {
             self.cat_sel = self.category.clone();
             return;
         };
-        if matches!(self.route, Route::Search | Route::Favorites | Route::History | Route::Settings) {
+        if matches!(
+            self.route,
+            Route::Search | Route::Favorites | Route::History | Route::Downloads | Route::Settings
+        ) {
             self.exit_immersive();
             self.pause_for_hidden_stage();
         }
@@ -726,10 +787,186 @@ impl BiliApp {
             return;
         }
         self.immersive = on;
-        self.stage.write_layout(on);
+        self.apply_stage_layout();
+    }
+
+    /// 写入舞台布局文件并通知舞台：真全屏或沉浸模式都把舞台铺满客户区。
+    fn apply_stage_layout(&mut self) {
+        let zero = self.immersive || self.fullscreen;
+        self.stage.write_layout(zero);
         if self.stage_ready {
-            self.backend.hub.send(&json!({"type": "layout", "immersive": on}));
+            self.backend.hub.send(&json!({"type": "layout", "immersive": zero}));
         }
+    }
+
+    fn send_layout_flag(&self) {
+        if self.stage_ready {
+            self.backend.hub.send(&json!({"type": "layout", "immersive": true}));
+        }
+    }
+
+    /// 真全屏开关：CPUI 原生窗口无边框全屏 + 3D 舞台铺满整屏。
+    pub fn set_fullscreen(&mut self, on: bool) {
+        let allowed = matches!(self.route, Route::Explore | Route::Watch) && self.stage_ready;
+        let on = on && allowed;
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        self.pending_fullscreen = Some(on);
+        self.apply_stage_layout();
+        if self.stage_ready {
+            self.backend.hub.send(&json!({"type": "fullscreen", "on": on}));
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self) {
+        self.set_fullscreen(!self.fullscreen);
+    }
+
+    // ------------------------------------------------------------------
+    // 下载：同步状态、创建任务与任务操作
+    // ------------------------------------------------------------------
+
+    /// 在后台 runtime 里执行下载相关异步任务并把结果 Msg 回灌给 UI。
+    fn spawn_dl_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = Vec<Msg>> + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let slot = self.waker_slot.clone();
+        self.rt.spawn(async move {
+            for msg in fut.await {
+                let _ = tx.send(msg);
+            }
+            wake_slot(&slot);
+        });
+    }
+
+    pub fn refresh_downloads(&self) {
+        let backend = Arc::clone(&self.backend);
+        self.spawn_dl_task(async move {
+            let resp = backend.downloads_snapshot().await;
+            vec![Msg::Downloads(resp)]
+        });
+    }
+
+    pub fn start_download_current(&mut self) {
+        let Some(np) = &self.now_playing else {
+            self.push_toast("还没有正在播放的视频，无法创建下载任务", ToastTone::Info);
+            return;
+        };
+        let bvid = np.video.bvid.clone();
+        if bvid.is_empty() {
+            return;
+        }
+        let req = DownloadRequest {
+            bvid,
+            cid: 0,
+            title: np.video.title.clone(),
+            author: np.video.author.clone(),
+            cover: np.video.pic.clone(),
+            quality: Some(self.pref_video_quality.clone()),
+            qn: None,
+        };
+        let backend = Arc::clone(&self.backend);
+        let quality_label = self.pref_video_quality.clone();
+        self.spawn_dl_task(async move {
+            let _ = backend.clone().push_downloads(true).await;
+            let mut out = Vec::new();
+            match backend.start_download(req).await {
+                Ok(job) => {
+                    let resp = backend.downloads_snapshot().await;
+                    out.push(Msg::Downloads(resp));
+                    let q = if quality_label.eq_ignore_ascii_case("auto") {
+                        "自动".to_string()
+                    } else {
+                        quality_label
+                    };
+                    out.push(Msg::Toast(
+                        format!("已加入下载队列：{}（{q}）", ellipsis(&job.title, 22)),
+                        ToastTone::Success,
+                    ));
+                }
+                Err(e) => {
+                    out.push(Msg::Toast(
+                        format!("创建下载任务失败：{e}"),
+                        ToastTone::Error,
+                    ));
+                }
+            }
+            out
+        });
+    }
+
+    pub fn cancel_download_id(&mut self, id: &str) {
+        let backend = Arc::clone(&self.backend);
+        if !self.backend.cancel_download(id) {
+            self.push_toast("任务已不在进行中", ToastTone::Info);
+        }
+        self.spawn_dl_task(async move {
+            backend.push_downloads(true).await;
+            vec![Msg::Downloads(backend.downloads_snapshot().await)]
+        });
+    }
+
+    pub fn retry_download_id(&mut self, id: &str) {
+        let backend = Arc::clone(&self.backend);
+        let id = id.to_string();
+        self.spawn_dl_task(async move {
+            let mut out = Vec::new();
+            match backend.clone().retry_download(&id).await {
+                Ok(job) => {
+                    let resp = backend.downloads_snapshot().await;
+                    out.push(Msg::Downloads(resp));
+                    out.push(Msg::Toast(
+                        format!("已重新开始下载：{}", ellipsis(&job.title, 22)),
+                        ToastTone::Success,
+                    ));
+                }
+                Err(e) => {
+                    out.push(Msg::Toast(format!("重试失败：{e}"), ToastTone::Error));
+                }
+            }
+            out
+        });
+    }
+
+    pub fn remove_download_id(&mut self, id: &str, delete_file: bool) {
+        let backend = Arc::clone(&self.backend);
+        let id = id.to_string();
+        self.spawn_dl_task(async move {
+            let mut out = Vec::new();
+            match backend.remove_download(&id, delete_file).await {
+                Ok(()) => {
+                    let resp = backend.downloads_snapshot().await;
+                    out.push(Msg::Downloads(resp));
+                    out.push(Msg::Toast(
+                        if delete_file {
+                            "已删除本地文件与记录".to_string()
+                        } else {
+                            "已移除下载记录".to_string()
+                        },
+                        ToastTone::Success,
+                    ));
+                }
+                Err(e) => {
+                    out.push(Msg::Toast(format!("删除失败：{e}"), ToastTone::Error));
+                }
+            }
+            out
+        });
+    }
+
+    pub fn reveal_download_id(&mut self, id: Option<&str>) {
+        let backend = Arc::clone(&self.backend);
+        let id = id.map(|s| s.to_string());
+        self.spawn_dl_task(async move {
+            match backend.reveal_download(id.as_deref()).await {
+                Ok(_) => Vec::new(),
+                Err(e) => vec![Msg::Toast(format!("无法打开下载位置：{e}"), ToastTone::Error)],
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -978,6 +1215,10 @@ impl BiliApp {
                 self.spawn_snapshot();
                 self.push_toast("已刷新本地数据", ToastTone::Info);
             }
+            Route::Downloads => {
+                self.refresh_downloads();
+                self.push_toast("正在刷新下载列表…", ToastTone::Info);
+            }
         }
     }
 
@@ -1064,9 +1305,9 @@ impl BiliApp {
                 } else {
                     self.send_route_explore();
                 }
-                if self.immersive {
-                    self.stage.write_layout(true);
-                    self.backend.hub.send(&json!({"type": "layout", "immersive": true}));
+                self.apply_stage_layout();
+                if self.fullscreen {
+                    self.send_layout_flag();
                 }
                 self.sync_stage_visibility();
             }
@@ -1076,6 +1317,10 @@ impl BiliApp {
             "request_immersive" => {
                 let value = v["value"].as_bool().unwrap_or(false);
                 self.set_immersive(value);
+            }
+            "request_fullscreen" => {
+                let value = v["value"].as_bool().unwrap_or(!self.fullscreen);
+                self.set_fullscreen(value);
             }
             "toast" => {
                 let msg = v["message"].as_str().unwrap_or("").to_string();

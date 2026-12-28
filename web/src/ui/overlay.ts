@@ -8,11 +8,14 @@ import {
   DANMAKU_SCALE_OPTIONS,
   DANMAKU_SPEED_OPTIONS,
   escapeHtml,
+  formatBytes,
   formatCount,
   formatDuration,
+  formatSpeed,
   normalizeDanmakuSettings,
   truncate,
   type DanmakuSettings,
+  type DownloadJob,
   type PlaybackState,
   type VideoCard,
 } from "../types";
@@ -20,8 +23,22 @@ import {
 export interface QualityMenuItem {
   value: string;
   label: string;
+  /** 徽标：HDR / 杜比视界 / 4K / 60帧 / 高码率 / 8K / 杜比音效 */
+  tags?: string[];
+  /** 当前账号下不可用原因（需登录 / 需大会员）；为空表示可播放 */
+  note?: string;
+  disabled?: boolean;
   /** 是否为本次播放实际命中的档位（上游可能降档，如匿名播放 PGC 只有 360P） */
   current?: boolean;
+}
+
+/** 下载面板中的清晰度选项。 */
+export interface DownloadQualityItem {
+  value: string;
+  label: string;
+  tags?: string[];
+  note?: string;
+  disabled?: boolean;
 }
 
 function metaItem(svg: string, text: string, cls = ""): string {
@@ -261,8 +278,13 @@ export interface CinemaOverlayCallbacks {
   onToggleDanmaku: () => void;
   onSelectQuality: (value: string) => void;
   onDanmakuSettings: (patch: Partial<DanmakuSettings>) => void;
+  /** 下载面板：开始下载（quality 为 auto / 720 / qn125 等） */
+  onStartDownload: (quality: string) => void;
+  /** 下载面板操作：start / cancel / retry / reveal / remove / remove-file / open-dir */
+  onDownloadAction: (action: string, id?: string) => void;
   onToggleFavorite: () => void;
   onImmersive: () => void;
+  onToggleFullscreen: () => void;
   onRetry: () => void;
   onOpenBili: () => void;
 }
@@ -276,9 +298,22 @@ export class CinemaOverlay {
   private dmPanelEl!: HTMLElement;
   private dmBodyEl!: HTMLElement;
   private dmSettingsBtn!: HTMLButtonElement;
+  private dlPanelEl!: HTMLElement;
+  private dlBodyEl!: HTMLElement;
+  private dlBtn!: HTMLButtonElement;
+  private fullscreenBtn!: HTMLButtonElement;
+  private dlPanelOpen = false;
+  private dlQualities: DownloadQualityItem[] = [];
+  private dlQualityValue = "auto";
+  private dlJobs: DownloadJob[] = [];
+  private dlBvid = "";
+  private dlDir = "";
+  private dlFfmpeg = true;
+  private dlBusy = false;
   private dmPanelOpen = false;
   private qualityMenuOpen = false;
   private qualityLabel = "高清 720P";
+  private qualityBadges: string[] = [];
   private qualityItems: QualityMenuItem[] = [];
   private qualityValue = "auto";
   private dmSettings: DanmakuSettings = normalizeDanmakuSettings({});
@@ -332,6 +367,8 @@ export class CinemaOverlay {
           </div>
         </div>
         <div class="cin-top-right">
+          <button class="icon-btn glass" data-act="download" id="cin-download" title="下载到本地" aria-label="下载到本地" aria-expanded="false">${icon("download", 18)}</button>
+          <button class="icon-btn glass" data-act="fullscreen" id="cin-fullscreen" title="真全屏（F）" aria-label="全屏">${icon("expand", 18)}</button>
           <button class="icon-btn glass" data-act="favorite" id="cin-fav" title="收藏 / 取消收藏" aria-label="收藏">${icon("heart", 18)}</button>
           <button class="btn btn-glass btn-sm" data-act="immersive" id="cin-immersive">${icon("expand", 15)} <span>沉浸</span></button>
         </div>
@@ -378,6 +415,14 @@ export class CinemaOverlay {
         </div>
         <div class="dm-panel-body" id="cin-dm-body"></div>
       </div>
+
+      <div class="dl-panel glass-strong" id="cin-dl-panel" hidden>
+        <div class="dm-panel-head">
+          <b>下载到本地</b>
+          <button class="icon-btn sm" data-act="dl-close" title="关闭" aria-label="关闭下载面板">${icon("close", 14)}</button>
+        </div>
+        <div class="dl-panel-body" id="cin-dl-body"></div>
+      </div>
     `;
     container.appendChild(this.root);
 
@@ -388,6 +433,10 @@ export class CinemaOverlay {
     this.dmPanelEl = this.q("#cin-dm-panel");
     this.dmBodyEl = this.q("#cin-dm-body");
     this.dmSettingsBtn = this.q<HTMLButtonElement>("#cin-dm-settings");
+    this.dlPanelEl = this.q("#cin-dl-panel");
+    this.dlBodyEl = this.q("#cin-dl-body");
+    this.dlBtn = this.q<HTMLButtonElement>("#cin-download");
+    this.fullscreenBtn = this.q<HTMLButtonElement>("#cin-fullscreen");
     this.favBtn = this.q<HTMLButtonElement>("#cin-fav");
     this.immersiveBtn = this.q<HTMLButtonElement>("#cin-immersive");
     this.loadingEl = this.q("#cin-loading");
@@ -408,6 +457,32 @@ export class CinemaOverlay {
 
     this.root.addEventListener("click", (ev) => {
       const target = ev.target as HTMLElement;
+
+      // 下载面板：选择清晰度 / 开始下载 / 任务操作
+      if (target.closest("#cin-dl-panel")) {
+        const qBtn = target.closest<HTMLElement>("[data-dl-q]");
+        if (qBtn) {
+          if (qBtn.hasAttribute("disabled")) return;
+          this.dlQualityValue = qBtn.dataset.dlQ || "auto";
+          this.renderDownloadBody();
+          return;
+        }
+        const actBtn = target.closest<HTMLElement>("[data-dl-action]");
+        if (actBtn) {
+          const act = actBtn.dataset.dlAction || "";
+          const id = actBtn.dataset.dlId || undefined;
+          if (act === "start") {
+            if (this.dlBusy) return;
+            this.cb.onStartDownload(this.dlQualityValue);
+          } else if (act === "select") {
+            this.dlQualityValue = actBtn.dataset.dlQ || "auto";
+            this.renderDownloadBody();
+          } else if (act) {
+            this.cb.onDownloadAction(act, id);
+          }
+        }
+        return;
+      }
 
       // 弹幕设置面板内的选项
       const dmOpt = target.closest<HTMLElement>(
@@ -432,6 +507,7 @@ export class CinemaOverlay {
       // 清晰度菜单选项
       const qOpt = target.closest<HTMLElement>("[data-q]");
       if (qOpt) {
+        if (qOpt.hasAttribute("disabled")) return;
         const value = qOpt.dataset.q || "auto";
         this.closePopups();
         this.cb.onSelectQuality(value);
@@ -454,10 +530,21 @@ export class CinemaOverlay {
         this.setDmPanelOpen(!this.dmPanelOpen);
         return;
       }
+      if (act === "download") {
+        this.setDlPanelOpen(!this.dlPanelOpen);
+        return;
+      }
+      if (act === "dl-close") {
+        this.setDlPanelOpen(false);
+        return;
+      }
       this.closePopups();
       switch (act) {
         case "back":
           this.cb.onBack();
+          break;
+        case "fullscreen":
+          this.cb.onToggleFullscreen();
           break;
         case "toggle":
           this.cb.onToggle();
@@ -556,14 +643,18 @@ export class CinemaOverlay {
     this.setLoading(true, "正在解析 3D 视频流…");
   }
 
-  setQuality(label: string) {
+  setQuality(label: string, badges: string[] = []) {
     this.qualityLabel = label || "高清 720P";
-    const span = this.qualityEl.querySelector<HTMLElement>(".q-text");
-    if (span) span.textContent = this.qualityLabel;
-    else this.qualityEl.textContent = this.qualityLabel;
+    this.qualityBadges = badges;
+    const badgeHtml = badges
+      .slice(0, 2)
+      .map((b) => `<span class="q-badge hdr">${escapeHtml(b)}</span>`)
+      .join("");
+    this.qualityEl.innerHTML = `<span class="q-text">${escapeHtml(this.qualityLabel)}</span>${badgeHtml}<span class="caret">${icon("chevronRight", 11)}</span>`;
+    this.qualityEl.title = badges.length ? `当前清晰度：${this.qualityLabel}（支持 ${badges.join(" / ")}）` : "调整视频清晰度";
   }
 
-  /** 更新清晰度下拉菜单：options 由页面的 accept_quality 生成，activeValue 为用户当前偏好 slug。 */
+  /** 更新清晰度下拉菜单：options 由完整的视频清晰度目录生成，activeValue 为用户当前偏好。 */
   setQualityOptions(options: QualityMenuItem[], activeValue: string) {
     this.qualityItems = options;
     this.qualityValue = activeValue || "auto";
@@ -577,10 +668,18 @@ export class CinemaOverlay {
     }
     this.qualityMenuEl.innerHTML = this.qualityItems
       .map((opt) => {
-        const active = opt.value === this.qualityValue;
-        return `<button class="pop-item${active ? " active" : ""}" data-q="${escapeHtml(opt.value)}" role="option" aria-selected="${active}">
-          <span class="pop-item-label">${escapeHtml(opt.label)}${opt.current ? `<span class="pop-item-tag">当前实际</span>` : ""}</span>
-          <span class="pop-item-check">${active ? icon("check", 14) : ""}</span>
+        const active = !opt.disabled && opt.value === this.qualityValue;
+        const tags = (opt.tags || [])
+          .map((t) => `<span class="q-badge ${t === "HDR" || t === "杜比视界" ? "hdr" : t === "4K" || t === "8K" ? "uhd" : ""}">${escapeHtml(t)}</span>`)
+          .join("");
+        const cur = opt.current ? `<span class="pop-item-tag">当前实际</span>` : "";
+        const note = opt.note ? `<span class="pop-item-sub">${escapeHtml(opt.note)}</span>` : "";
+        return `<button class="pop-item${active ? " active" : ""}${opt.disabled ? " disabled" : ""}" data-q="${escapeHtml(opt.value)}" role="option" aria-selected="${active}" ${opt.disabled ? `disabled aria-disabled="true"` : ""}>
+          <span class="pop-item-main">
+            <span class="pop-item-label">${escapeHtml(opt.label)}${tags}${cur}</span>
+            ${note}
+          </span>
+          <span class="pop-item-check">${active ? icon("check", 14) : opt.disabled ? icon("mute", 13) : ""}</span>
         </button>`;
       })
       .join("");
@@ -591,7 +690,10 @@ export class CinemaOverlay {
     this.qualityMenuEl.hidden = !open;
     this.qualityEl.classList.toggle("open", open);
     this.qualityEl.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) this.setDmPanelOpen(false);
+    if (open) {
+      this.setDmPanelOpen(false);
+      this.setDlPanelOpen(false);
+    }
   }
 
   private setDmPanelOpen(open: boolean) {
@@ -602,13 +704,125 @@ export class CinemaOverlay {
     if (open) {
       this.renderDmBody();
       this.setQualityMenuOpen(false);
+      this.setDlPanelOpen(false);
     }
   }
 
+  private setDlPanelOpen(open: boolean) {
+    this.dlPanelOpen = open;
+    this.dlPanelEl.hidden = !open;
+    this.dlBtn.classList.toggle("active", open);
+    this.dlBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      this.renderDownloadBody();
+      this.setQualityMenuOpen(false);
+      this.setDmPanelOpen(false);
+    }
+  }
+
+  /** 下载面板数据：清晰度选项 + 当前视频的下载任务 + 保存目录 / ffmpeg 状态。 */
+  setDownloadData(data: {
+    bvid?: string;
+    qualities?: DownloadQualityItem[];
+    jobs?: DownloadJob[];
+    dir?: string;
+    ffmpeg?: boolean;
+    busy?: boolean;
+  }) {
+    if (data.bvid !== undefined) this.dlBvid = data.bvid;
+    if (data.qualities !== undefined) {
+      const prev = this.dlQualities;
+      this.dlQualities = data.qualities;
+      // 之前选中的档位若已不存在或不可用，回到自动
+      const stillOk = this.dlQualityValue === "auto" || data.qualities.some((q) => q.value === this.dlQualityValue && !q.disabled);
+      if (!stillOk || prev.length === 0) this.dlQualityValue = "auto";
+    }
+    if (data.jobs !== undefined) this.dlJobs = data.jobs;
+    if (data.dir !== undefined) this.dlDir = data.dir;
+    if (data.ffmpeg !== undefined) this.dlFfmpeg = data.ffmpeg;
+    if (data.busy !== undefined) this.dlBusy = data.busy;
+    this.renderDownloadBody();
+  }
+
+  private renderDownloadBody() {
+    const qs = this.dlQualities;
+    const jobs = this.dlJobs.filter((j) => !this.dlBvid || j.bvid === this.dlBvid);
+    const qHtml =
+      qs.length === 0
+        ? `<div class="dl-empty">正在读取该视频的完整清晰度列表…</div>`
+        : qs
+            .map((q) => {
+              const active = q.value === this.dlQualityValue && !q.disabled;
+              const tags = (q.tags || [])
+                .map((t) => `<span class="q-badge ${t === "HDR" || t === "杜比视界" ? "hdr" : t === "4K" || t === "8K" ? "uhd" : ""}">${escapeHtml(t)}</span>`)
+                .join("");
+              const note = q.note ? `<span class="dl-q-note">${escapeHtml(q.note)}</span>` : "";
+              return `<button class="dl-q-item${active ? " active" : ""}${q.disabled ? " disabled" : ""}" data-dl-q="${escapeHtml(q.value)}" ${q.disabled ? "disabled" : ""}>
+                <span class="dl-q-main"><span class="dl-q-label">${escapeHtml(q.label)}</span>${tags}${note}</span>
+                <span class="dl-q-radio">${active ? icon("check", 12) : ""}</span>
+              </button>`;
+            })
+            .join("");
+    const playable = qs.filter((q) => !q.disabled).length;
+    const jobsHtml =
+      jobs.length === 0
+        ? ""
+        : `<div class="dl-jobs"><div class="dl-jobs-title">本视频下载任务</div>${jobs.map((j) => this.renderDlJob(j)).join("")}</div>`;
+    this.dlBodyEl.innerHTML = `
+      <div class="dl-section-title"><span>清晰度</span><em>${qs.length ? `${playable}/${qs.length} 档当前可用` : ""}</em></div>
+      <div class="dl-q-list">${qHtml}</div>
+      ${this.dlFfmpeg ? "" : `<div class="dl-warn">${icon("info", 13)} 未检测到 ffmpeg：DASH 档位会自动改用单文件直下（实际清晰度以成片为准）。</div>`}
+      <div class="dl-start-row">
+        <button class="btn btn-primary btn-sm dl-start" data-dl-action="start" ${qs.length === 0 || this.dlBusy ? "disabled" : ""}>${icon("download", 14)} ${this.dlBusy ? "正在创建任务…" : "开始下载"}</button>
+        <button class="dl-link" data-dl-action="open-dir" title="${escapeHtml(this.dlDir)}">${icon("folder", 13)} 打开下载文件夹</button>
+      </div>
+      ${jobsHtml}
+      <div class="dl-foot" title="${escapeHtml(this.dlDir)}">保存目录：${escapeHtml(truncate(this.dlDir || "data/downloads", 46))}</div>
+    `;
+  }
+
+  private renderDlJob(j: DownloadJob): string {
+    const active = ["queued", "resolving", "downloading", "merging"].includes(j.status);
+    const pct = Math.max(0, Math.min(100, Math.round((j.progress || 0) * 100)));
+    const statusLabel = j.status === "done" ? "已完成" : j.status === "error" ? "下载失败" : j.status === "canceled" ? "已取消" : j.phase || "下载中";
+    const badges = [
+      j.hdr ? `<span class="q-badge hdr">HDR</span>` : "",
+      j.dolby_vision ? `<span class="q-badge hdr">杜比视界</span>` : "",
+      j.needs_merge ? `<span class="q-badge">DASH 合流</span>` : "",
+    ].join("");
+    const bytes = j.total > 0 ? `${formatBytes(j.downloaded)} / ${formatBytes(j.total)}` : j.downloaded > 0 ? formatBytes(j.downloaded) : "";
+    const speed = active && j.speed > 0 ? ` · ${formatSpeed(j.speed)}` : "";
+    let actions = "";
+    if (active) {
+      actions += `<button class="dl-act" data-dl-action="cancel" data-dl-id="${escapeHtml(j.id)}">取消</button>`;
+    } else if (j.status === "error" || j.status === "canceled") {
+      actions += `<button class="dl-act" data-dl-action="retry" data-dl-id="${escapeHtml(j.id)}">重试</button>`;
+    } else if (j.status === "done") {
+      actions += `<button class="dl-act" data-dl-action="reveal" data-dl-id="${escapeHtml(j.id)}">打开位置</button>`;
+    }
+    if (!active) {
+      actions += `<button class="dl-act" data-dl-action="remove" data-dl-id="${escapeHtml(j.id)}">移除</button>`;
+      if (j.status === "done") {
+        actions += `<button class="dl-act danger" data-dl-action="remove-file" data-dl-id="${escapeHtml(j.id)}">删除文件</button>`;
+      }
+    }
+    return `<div class="dl-job ${escapeHtml(j.status)}">
+      <div class="dl-job-top">
+        <span class="dl-job-name" title="${escapeHtml(j.file_name || j.title)}">${escapeHtml(j.quality_label || `qn${j.qn}`)} ${badges}</span>
+        <span class="dl-job-pct">${j.status === "done" ? "100%" : active ? `${pct}%` : ""}</span>
+      </div>
+      <div class="dl-bar"><i style="width:${j.status === "done" ? 100 : pct}%"></i></div>
+      <div class="dl-job-meta">${escapeHtml(statusLabel)}${bytes ? ` · ${bytes}` : ""}${speed}${j.status === "done" ? ` · ${escapeHtml(truncate(j.file_name, 28))}` : ""}</div>
+      ${j.error ? `<div class="dl-job-err">${escapeHtml(truncate(j.error, 80))}</div>` : ""}
+      <div class="dl-job-actions">${actions}</div>
+    </div>`;
+  }
+
   private closePopups(): boolean {
-    const had = this.qualityMenuOpen || this.dmPanelOpen;
+    const had = this.qualityMenuOpen || this.dmPanelOpen || this.dlPanelOpen;
     if (this.qualityMenuOpen) this.setQualityMenuOpen(false);
     if (this.dmPanelOpen) this.setDmPanelOpen(false);
+    if (this.dlPanelOpen) this.setDlPanelOpen(false);
     return had;
   }
 
@@ -757,5 +971,13 @@ export class CinemaOverlay {
   setImmersive(on: boolean) {
     this.immersive = on;
     this.immersiveBtn.innerHTML = `${icon(on ? "shrink" : "expand", 15)} <span>${on ? "退出沉浸" : "沉浸"}</span>`;
+  }
+
+  /** 真全屏状态：切换按钮图标/标题，并同步页面语义（隐藏其余壳 UI 由 CSS 处理）。 */
+  setFullscreen(on: boolean) {
+    this.fullscreenBtn.innerHTML = icon(on ? "shrink" : "expand", 18);
+    this.fullscreenBtn.classList.toggle("active", on);
+    this.fullscreenBtn.title = on ? "退出全屏（Esc / F）" : "真全屏（F）";
+    this.fullscreenBtn.setAttribute("aria-label", on ? "退出全屏" : "全屏");
   }
 }

@@ -10,10 +10,11 @@ use serde_json::{Value, json};
 use tokio::sync::{RwLock, mpsc};
 
 use crate::bili::{BiliClient, BiliError, thumb_url};
+use crate::download::DownloadState;
 use crate::protocol::{
-    AccountInfo, CommentsResponse, FeedResponse, HistoryItem, PlayInfo, PublicSettings,
-    RelatedResponse, SearchResponse, Settings, SettingsPatch, StateSnapshot, VideoCard,
-    VideoDetail, category_info,
+    AccountInfo, CommentsResponse, DownloadsResponse, FeedResponse, HistoryItem, PlayInfo,
+    PublicSettings, RelatedResponse, SearchResponse, Settings, SettingsPatch, StateSnapshot,
+    VideoCard, VideoDetail, category_info,
 };
 use crate::store::{ImageCache, Store, is_allowed_host};
 use crate::util::now_ts;
@@ -25,6 +26,7 @@ pub enum UiEvent {
     Stage(Value),
     StageConnected,
     StageDisconnected,
+    Downloads(DownloadsResponse),
 }
 
 /// WebSocket 客户端 Hub：CPUI 通过它把命令发给 3D 舞台，舞台事件再回传给原生 UI。
@@ -86,6 +88,7 @@ pub struct Backend {
     pub store: Store,
     pub images: ImageCache,
     pub hub: Hub,
+    pub downloads: DownloadState,
     feeds: RwLock<HashMap<String, CachedFeed>>,
     account_cache: RwLock<(AccountInfo, i64)>,
     ui_tx: Mutex<Option<mpsc::Sender<UiEvent>>>,
@@ -103,6 +106,7 @@ impl Backend {
     pub fn new(data_dir: PathBuf, port: u16) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
         let store = Store::load(&data_dir);
+        let downloads = DownloadState::load(&data_dir);
         let bili = BiliClient::new()?;
         let backend = Arc::new(Self {
             data_dir,
@@ -111,6 +115,7 @@ impl Backend {
             store,
             images: ImageCache::new(280),
             hub: Hub::default(),
+            downloads,
             feeds: RwLock::new(HashMap::new()),
             account_cache: RwLock::new((AccountInfo::default(), 0)),
             ui_tx: Mutex::new(None),
@@ -271,7 +276,7 @@ impl Backend {
         cid: Option<u64>,
         qn: u32,
     ) -> Result<PlayInfo, BiliError> {
-        let qn = if qn == 0 { 80 } else { qn };
+        let qn = if qn == 0 { 80 } else { qn.min(127) };
         let cid = match cid {
             Some(c) if c != 0 => c,
             _ => {

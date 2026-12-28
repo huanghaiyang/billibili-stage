@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cpui::{
-    App, Bitmap, Color, ColorStop, GradientShape, IconName, Rect, Scrollbar, Sizing, Theme, Ui,
+    App, Bitmap, Color, ColorStop, GradientShape, IconName, Key, Rect, Scrollbar, Sizing, Theme, Ui,
 };
 
 use crate::app::{BiliApp, Route, ToastTone, ellipsis};
-use crate::protocol::{CATEGORIES, SettingsPatch, VideoCard, category_info};
+use crate::protocol::{CATEGORIES, DownloadJob, SettingsPatch, VideoCard, category_info};
 use crate::stage::{PLAYERBAR_H, SIDEBAR_W, TOPBAR_H};
 use crate::util::{format_count, format_duration, format_relative, format_time_f64};
 
@@ -72,6 +72,26 @@ impl App for BiliApp {
             self.started = true;
             self.after_start();
         }
+        if let Some(on) = self.pending_fullscreen.take() {
+            ui.set_fullscreen(on);
+        }
+        if matches!(self.route, Route::Explore | Route::Watch) {
+            if ui.key_pressed(Key::F11) {
+                self.toggle_fullscreen();
+            }
+        }
+        if ui.key_pressed(Key::Escape) {
+            if self.confirm_delete_dl.is_some() {
+                self.confirm_delete_dl = None;
+            } else if self.fullscreen {
+                self.set_fullscreen(false);
+            } else if self.immersive {
+                self.set_immersive(false);
+            }
+            if let Some(on) = self.pending_fullscreen.take() {
+                ui.set_fullscreen(on);
+            }
+        }
         self.stage.tick();
         self.sync_stage_visibility();
         self.show_toasts(ui);
@@ -115,7 +135,7 @@ impl BiliApp {
     }
 
     pub fn render(&mut self, ui: &mut Ui<'_>) {
-        if self.immersive {
+        if self.immersive || self.fullscreen {
             self.render_immersive(ui);
             return;
         }
@@ -172,7 +192,24 @@ impl BiliApp {
                 "观看历史".into(),
                 format!("{} 条观看记录 · 进度由 3D 放映厅实时回传", self.history.len()),
             ),
-            Route::Settings => ("设置".into(), "账号登录态 · 3D 舞台画质 · 关于".into()),
+            Route::Downloads => {
+                let active = self
+                    .downloads
+                    .items
+                    .iter()
+                    .filter(|j| matches!(j.status.as_str(), "queued" | "resolving" | "downloading" | "merging"))
+                    .count();
+                (
+                    "下载管理".into(),
+                    format!(
+                        "{} 个本地下载任务{} · {}",
+                        self.downloads.items.len(),
+                        if active > 0 { format!(" · {active} 个进行中") } else { String::new() },
+                        if self.downloads.ffmpeg { "ffmpeg 已就绪 · 支持 DASH 音视频合流" } else { "未检测到 ffmpeg · 仅单文件直下" }
+                    ),
+                )
+            }
+            Route::Settings => ("设置".into(), "账号登录态 · 3D 舞台画质 · 视频与弹幕偏好 · 下载目录 · 关于".into()),
         }
     }
 
@@ -274,6 +311,15 @@ impl BiliApp {
                             ui.sidebar_item(&mut self.nav_sel, Route::History, "观看历史")
                                 .icon(IconName::History)
                                 .badge(self.history.len());
+                            let dl_badge = self.downloads.items.len();
+                            {
+                                let dl_resp = ui
+                                    .sidebar_item(&mut self.nav_sel, Route::Downloads, "下载管理")
+                                    .icon(IconName::DownloadLine);
+                                if dl_badge > 0 {
+                                    dl_resp.badge(dl_badge);
+                                }
+                            }
                             ui.sidebar_item(&mut self.nav_sel, Route::Settings, "设置")
                                 .icon(IconName::Settings);
                         });
@@ -352,6 +398,7 @@ impl BiliApp {
         let mut do_search = false;
         let mut do_refresh = false;
         let mut do_immersive = false;
+        let mut do_fullscreen = false;
         let on_stage_page = matches!(self.route, Route::Explore | Route::Watch);
 
         ui.row()
@@ -399,6 +446,16 @@ impl BiliApp {
                     do_refresh = true;
                 }
                 if on_stage_page {
+                    if ui
+                        .button("真全屏")
+                        .icon(IconName::Expand)
+                        .small()
+                        .outline()
+                        .tooltip("无边框全屏（F11）· Esc 退出")
+                        .clicked()
+                    {
+                        do_fullscreen = true;
+                    }
                     let label = if self.immersive { "退出沉浸" } else { "沉浸 3D" };
                     let icon = if self.immersive { IconName::Shrink } else { IconName::Expand };
                     if ui.button(label).icon(icon).small().primary().clicked() {
@@ -417,6 +474,9 @@ impl BiliApp {
             let target = !self.immersive;
             self.set_immersive(target);
         }
+        if do_fullscreen {
+            self.set_fullscreen(true);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -429,6 +489,7 @@ impl BiliApp {
             Route::Search => self.render_search_page(ui),
             Route::Favorites => self.render_favorites_page(ui),
             Route::History => self.render_history_page(ui),
+            Route::Downloads => self.render_downloads_page(ui),
             Route::Settings => self.render_settings_page(ui),
         }
     }
@@ -520,16 +581,242 @@ impl BiliApp {
             .children(|ui| {
                 ui.canvas(92.0, 92.0).paint(|p| paint_logo(p, 92.0));
                 ui.text("BiliStage 沉浸 3D 视界").text_size(24.0).font_bold();
-                ui.text("舞台正在全屏接管；按 Esc 或画面内的「退出沉浸」按钮返回 CPUI 控制台。")
+                ui.text("舞台正在全屏接管；按 F11 / Esc 或画面内的「退出全屏」按钮返回 CPUI 控制台。")
                     .text_size(13.0)
                     .muted();
-                if ui.button("退出沉浸").outline().icon(IconName::Shrink).clicked() {
+                if ui.button("退出全屏").outline().icon(IconName::Shrink).clicked() {
                     exit = true;
                 }
             });
         if exit {
-            self.set_immersive(false);
+            self.exit_immersive();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 下载管理页
+    // ------------------------------------------------------------------
+
+    fn render_downloads_page(&mut self, ui: &mut Ui<'_>) {
+        let items = self.downloads.items.clone();
+        let dir = self.downloads.dir.clone();
+        let ffmpeg = self.downloads.ffmpeg;
+        let active = items
+            .iter()
+            .filter(|j| matches!(j.status.as_str(), "queued" | "resolving" | "downloading" | "merging"))
+            .count();
+        let mut action: Option<(String, String, bool)> = None; // (op, id, delete_file)
+
+        ui.column().w_fill().h_fill().p(24).gap(14).children(|ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                ui.column().gap(2).children(|ui| {
+                    ui.text("下载管理").text_size(22.0).font_bold();
+                    ui.text(format!(
+                        "{} 个任务{} · 保存目录：{}",
+                        items.len(),
+                        if active > 0 { format!(" · {active} 个进行中") } else { String::new() },
+                        ellipsis(&dir, 56)
+                    ))
+                    .text_size(12.0)
+                    .muted();
+                });
+                ui.row().gap(6).items_center().children(|ui| {
+                    if ffmpeg {
+                        pill(ui, "ffmpeg 已就绪 · 支持 DASH 合流", c(GREEN));
+                    } else {
+                        pill(ui, "未检测到 ffmpeg · 仅单文件直下", c(AMBER));
+                    }
+                });
+                ui.spacer();
+                if ui.button("刷新").small().outline().icon(IconName::Refresh).clicked() {
+                    self.refresh_downloads();
+                }
+                if ui.button("打开下载文件夹").small().outline().icon(IconName::FolderOpen).clicked() {
+                    self.reveal_download_id(None);
+                }
+            });
+
+            if items.is_empty() {
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .justify_center()
+                    .items_center()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.canvas(190.0, 120.0).paint(|p| paint_empty_art(p, 2));
+                        ui.text("还没有下载任务").text_size(20.0).font_bold();
+                        ui.text("在 3D 放映厅右上角点「下载」选择清晰度；或在播放条点「下载当前视频」按设置里的清晰度偏好创建任务。")
+                            .text_size(13.0)
+                            .muted();
+                        ui.text(if ffmpeg {
+                            "DASH 高清档位会自动下载音视频流并用 ffmpeg 合流为单个 MP4。"
+                        } else {
+                            "当前缺少 ffmpeg：DASH 档位会自动回退为单文件 MP4 直下；把 ffmpeg.exe 放到程序同级目录或设置 BILISTAGE_FFMPEG 即可启用合流。"
+                        })
+                        .text_size(12.0)
+                        .muted();
+                        if ui.button("去 3D 星轨画廊看看").primary().icon(IconName::Compass).clicked() {
+                            self.navigate(Route::Explore);
+                        }
+                    });
+                return;
+            }
+
+            ui.scroll()
+                .w_fill()
+                .h_fill()
+                .scrollbar(Scrollbar::Auto)
+                .children(|ui| {
+                    ui.column().w_fill().gap(10).pr(8).children(|ui| {
+                        for j in &items {
+                            if let Some(a) = self.download_row(ui, j) {
+                                action = Some(a);
+                            }
+                        }
+                    });
+                });
+        });
+
+        if let Some((op, id, _delete_file)) = action {
+            match op.as_str() {
+                "cancel" => self.cancel_download_id(&id),
+                "retry" => self.retry_download_id(&id),
+                "reveal" => self.reveal_download_id(if id.is_empty() { None } else { Some(&id) }),
+                "remove" => self.remove_download_id(&id, false),
+                "confirm-del" => self.confirm_delete_dl = Some(id),
+                "remove-file" => {
+                    self.confirm_delete_dl = None;
+                    self.remove_download_id(&id, true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 渲染单条下载任务卡片，返回需要执行的操作 `(op, id, delete_file)`。
+    fn download_row(&mut self, ui: &mut Ui<'_>, j: &DownloadJob) -> Option<(String, String, bool)> {
+        let active = matches!(j.status.as_str(), "queued" | "resolving" | "downloading" | "merging");
+        let pct = (j.progress.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let status_color = match j.status.as_str() {
+            "done" => c(GREEN),
+            "error" => c(RED),
+            "canceled" => c(MUTED),
+            _ => c(CYAN),
+        };
+        let status_text = match j.status.as_str() {
+            "done" => "已完成".to_string(),
+            "error" => "下载失败".to_string(),
+            "canceled" => "已取消".to_string(),
+            _ => {
+                if j.phase.is_empty() { "等待中".to_string() } else { j.phase.clone() }
+            }
+        };
+        let mut action: Option<(String, String, bool)> = None;
+        let confirm_del = self.confirm_delete_dl.as_deref() == Some(j.id.as_str());
+
+        ui.column().w_fill().gap(8).p(14).rounded(14).bg(c(SURFACE)).children(|ui| {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text(ellipsis(if j.title.is_empty() { &j.bvid } else { &j.title }, 46))
+                    .text_size(14.5)
+                    .font_semibold()
+                    .truncate();
+                let q_label = if j.quality_label.is_empty() {
+                    format!("qn{}", j.qn)
+                } else {
+                    j.quality_label.clone()
+                };
+                pill(ui, &q_label, c(CYAN));
+                if j.hdr {
+                    pill(ui, "HDR", c(AMBER));
+                }
+                if j.dolby_vision {
+                    pill(ui, "杜比视界", c(VIOLET));
+                }
+                if j.needs_merge {
+                    pill(ui, "DASH 合流", c(PINK));
+                }
+                if j.auto {
+                    pill(ui, "自动", c(MUTED));
+                }
+                ui.spacer();
+                pill(ui, &format!("{}%", if j.status == "done" { 100 } else { pct }), status_color);
+            });
+
+            let mut meta = format!("{} · {}", j.bvid, if j.author.is_empty() { "未知 UP" } else { &j.author });
+            if !active && j.status != "done" {
+                meta.push_str(&format!(" · {status_text}"));
+            } else if active {
+                meta.push_str(&format!(" · {status_text}"));
+            }
+            if j.total > 0 {
+                meta.push_str(&format!(" · {} / {}", format_bytes(j.downloaded), format_bytes(j.total)));
+            } else if j.downloaded > 0 {
+                meta.push_str(&format!(" · {}", format_bytes(j.downloaded)));
+            }
+            if active && j.speed > 0 {
+                meta.push_str(&format!(" · {}", format_speed(j.speed)));
+            }
+            ui.text(meta).text_size(11.5).muted().truncate();
+
+            let frac = if j.status == "done" { 1.0 } else { j.progress.clamp(0.0, 1.0) as f32 };
+            let bar_color = match j.status.as_str() {
+                "done" => c(GREEN),
+                "error" => c(RED),
+                _ => c(PINK),
+            };
+            ui.canvas(Sizing::FILL, 5.0).paint(|p| {
+                let (w, h) = p.size();
+                p.rounded(Rect::new(0.0, 0.0, w, h), h * 0.5, c(0x252A47));
+                if frac > 0.0 {
+                    p.rounded(Rect::new(0.0, 0.0, (w * frac).max(h), h), h * 0.5, bar_color);
+                }
+            });
+
+            if !j.error.is_empty() {
+                ui.text(ellipsis(&j.error, 110)).text_size(11.5).text_color(c(RED));
+            }
+            if !j.note.is_empty() {
+                ui.text(ellipsis(&j.note, 110)).text_size(11.5).muted();
+            }
+            if j.status == "done" && !j.file_name.is_empty() {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("成片文件").text_size(11.5).muted();
+                    ui.text(ellipsis(&j.file_name, 70))
+                        .text_size(11.5)
+                        .text_color(c(TEXT_SOFT))
+                        .truncate();
+                });
+            }
+
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if active {
+                    if ui.button("取消下载").small().outline().icon(IconName::Close).clicked() {
+                        action = Some(("cancel".into(), j.id.clone(), false));
+                    }
+                } else if j.status == "error" || j.status == "canceled" {
+                    if ui.button("重试").small().primary().icon(IconName::Refresh).clicked() {
+                        action = Some(("retry".into(), j.id.clone(), false));
+                    }
+                }
+                if j.status == "done" && ui.button("打开位置").small().primary().icon(IconName::FolderOpen).clicked() {
+                    action = Some(("reveal".into(), j.id.clone(), false));
+                }
+                if !active {
+                    if ui.button("移除记录").small().ghost().clicked() {
+                        action = Some(("remove".into(), j.id.clone(), false));
+                    }
+                    if j.status == "done" {
+                        let label = if confirm_del { "再次点击确认删除文件" } else { "删除本地文件" };
+                        if ui.button(label).small().outline().icon(IconName::Trash).clicked() {
+                            let op = if confirm_del { "remove-file" } else { "confirm-del" };
+                            action = Some((op.into(), j.id.clone(), confirm_del));
+                        }
+                    }
+                }
+            });
+        });
+        action
     }
 
     // ------------------------------------------------------------------
@@ -1063,6 +1350,9 @@ impl BiliApp {
         let mut clear_login = false;
         let mut relaunch = false;
         let mut browser = false;
+        let mut save_dl_dir = false;
+        let mut reset_dl_dir = false;
+        let mut open_dl_dir = false;
 
         let account = self.account.clone();
         let mut quality = self.pref_quality.clone();
@@ -1085,7 +1375,7 @@ impl BiliApp {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
                     ui.text("设置").text_size(22.0).font_bold();
-                    ui.text("账号登录态、3D 舞台渲染、视频清晰度与弹幕偏好、本地数据目录")
+                    ui.text("账号登录态、3D 舞台渲染、视频清晰度与弹幕偏好、本地下载目录")
                         .text_size(12.0)
                         .muted();
                 });
@@ -1347,10 +1637,48 @@ impl BiliApp {
                             });
                         });
 
+                        // 下载与本地文件
+                        ui.column().w_fill().gap(11).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
+                            ui.row().items_center().gap(8).children(|ui| {
+                                ui.text("下载与本地文件").text_size(16.5).font_bold();
+                                if self.pref_download_dir.trim().is_empty() {
+                                    pill(ui, "默认目录 · data/downloads", c(MUTED));
+                                } else {
+                                    pill(ui, "自定义目录", c(GREEN));
+                                }
+                                if self.downloads.ffmpeg {
+                                    pill(ui, "ffmpeg 已就绪", c(GREEN));
+                                } else {
+                                    pill(ui, "未检测到 ffmpeg · 仅单文件直下", c(AMBER));
+                                }
+                            });
+                            ui.text("下载的视频统一保存到该目录；留空使用默认目录 data/downloads。DASH 清晰度需要 ffmpeg 合流，未检测到 ffmpeg 时自动改用单文件 MP4 直下。")
+                                .text_size(11.5)
+                                .muted();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text_input(&mut self.dl_dir_input)
+                                    .placeholder("留空使用默认目录；或填写本机绝对路径，如 D:\\Videos\\BiliStage")
+                                    .w(520.0);
+                                if ui.button("保存目录").primary().small().icon(IconName::Check).clicked() {
+                                    save_dl_dir = true;
+                                }
+                                if ui.button("恢复默认").outline().small().icon(IconName::RotateCcw).clicked() {
+                                    reset_dl_dir = true;
+                                }
+                                if ui.button("打开当前目录").outline().small().icon(IconName::FolderOpen).clicked() {
+                                    open_dl_dir = true;
+                                }
+                            });
+                            ui.text(format!("当前生效目录：{}", self.downloads.dir))
+                                .text_size(11.5)
+                                .muted()
+                                .truncate();
+                        });
+
                         // 关于
                         ui.column().w_fill().gap(8).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
                             ui.text("关于 BiliStage").text_size(16.5).font_bold();
-                            about_row(ui, "版本", "v1.2.0 · BiliStage 哔哩星幕");
+                            about_row(ui, "版本", "v1.3.0 · BiliStage 哔哩星幕");
                             about_row(
                                 ui,
                                 "技术栈",
@@ -1402,6 +1730,23 @@ impl BiliApp {
         if save_login {
             self.save_login();
         }
+        if save_dl_dir {
+            let dir_value = self.dl_dir_input.trim().to_string();
+            let mut p = SettingsPatch::default();
+            p.download_dir = Some(dir_value);
+            self.apply_settings(p);
+            self.push_toast("下载目录已保存", ToastTone::Success);
+        }
+        if reset_dl_dir {
+            self.dl_dir_input.clear();
+            let mut p = SettingsPatch::default();
+            p.download_dir = Some(String::new());
+            self.apply_settings(p);
+            self.push_toast("下载目录已恢复为默认 data/downloads", ToastTone::Info);
+        }
+        if open_dl_dir {
+            self.reveal_download_id(None);
+        }
         if clear_login {
             self.clear_login();
         }
@@ -1421,6 +1766,7 @@ impl BiliApp {
             || patch.danmaku_speed.is_some()
             || patch.danmaku_density.is_some()
             || patch.danmaku_area.is_some()
+            || patch.download_dir.is_some()
         {
             self.apply_settings(patch);
         }
@@ -1484,6 +1830,8 @@ impl BiliApp {
         let mut fav_clicked = false;
         let mut external_clicked = false;
         let mut immersive_clicked = false;
+        let mut fullscreen_clicked = false;
+        let mut download_clicked = false;
         let frac = if duration > 0.0 {
             (time / duration).clamp(0.0, 1.0) as f32
         } else {
@@ -1605,6 +1953,16 @@ impl BiliApp {
                     }
                     if ui
                         .button("")
+                        .icon(IconName::DownloadLine)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("下载当前视频（按设置中的清晰度偏好）")
+                        .clicked()
+                    {
+                        download_clicked = true;
+                    }
+                    if ui
+                        .button("")
                         .icon(IconName::ExternalLink)
                         .icon_only()
                         .ghost()
@@ -1613,16 +1971,27 @@ impl BiliApp {
                     {
                         external_clicked = true;
                     }
-                    if on_stage_page
-                        && ui
+                    if on_stage_page {
+                        if ui
                             .button("")
                             .icon(IconName::Expand)
                             .icon_only()
                             .ghost()
+                            .tooltip("真全屏（F11）")
+                            .clicked()
+                        {
+                            fullscreen_clicked = true;
+                        }
+                        if ui
+                            .button("")
+                            .icon(IconName::Shrink)
+                            .icon_only()
+                            .ghost()
                             .tooltip("沉浸 3D")
                             .clicked()
-                    {
-                        immersive_clicked = true;
+                        {
+                            immersive_clicked = true;
+                        }
                     }
                 });
             });
@@ -1645,6 +2014,12 @@ impl BiliApp {
         if immersive_clicked {
             let target = !self.immersive;
             self.set_immersive(target);
+        }
+        if fullscreen_clicked {
+            self.set_fullscreen(true);
+        }
+        if download_clicked {
+            self.start_download_current();
         }
     }
 }
@@ -1691,6 +2066,29 @@ fn pill(ui: &mut Ui<'_>, text: &str, color: Color) {
         .children(|ui| {
             ui.text(text).text_size(10.5).font_medium().text_color(color);
         });
+}
+
+fn format_bytes(n: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let v = n as f64;
+    if v >= GB {
+        format!("{:.2} GB", v / GB)
+    } else if v >= MB {
+        format!("{:.1} MB", v / MB)
+    } else if v >= KB {
+        format!("{:.0} KB", v / KB)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        return String::new();
+    }
+    format!("{}/s", format_bytes(bytes_per_sec))
 }
 
 fn about_row(ui: &mut Ui<'_>, label: &str, value: &str) {

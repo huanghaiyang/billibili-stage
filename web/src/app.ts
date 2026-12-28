@@ -3,7 +3,7 @@ import { DanmakuController } from "./danmaku";
 import { CinemaScene } from "./three/CinemaScene";
 import { StageEngine } from "./three/engine";
 import { ExploreScene } from "./three/ExploreScene";
-import { CinemaOverlay, ExploreOverlay, type QualityMenuItem } from "./ui/overlay";
+import { CinemaOverlay, ExploreOverlay, type DownloadQualityItem, type QualityMenuItem } from "./ui/overlay";
 import { StandaloneShell, type PlayerBarState, type ShellPage } from "./ui/shell";
 import {
   categoryBlurb,
@@ -12,11 +12,15 @@ import {
   normalizeDanmakuSettings,
   normalizeQuality,
   normalizeQualityPref,
+  qualityPrefForQn,
+  qualityShortForQn,
   qualitySlugForQn,
   setCategoryGroups,
   truncate,
   type AccountInfo,
   type DanmakuSettings,
+  type DownloadJob,
+  type DownloadsResponse,
   type FeedResponse,
   type HistoryItem,
   type PlaybackState,
@@ -62,6 +66,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   danmaku_speed: 1.0,
   danmaku_density: "normal",
   danmaku_area: "full",
+  download_dir: "",
 };
 
 const DEFAULT_ACCOUNT: AccountInfo = { logged_in: false, uname: "", mid: 0, face: "", level: 0 };
@@ -94,7 +99,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.2.0";
+  private version = "1.3.0";
 
   // 播放状态
   private currentCard: VideoCard | null = null;
@@ -106,6 +111,15 @@ export class StageApp {
   private lastPlayback: PlaybackState | null = null;
   private lastErrorNotified = "";
   private immersive = false;
+  private fullscreen = false;
+
+  // 下载状态
+  private downloads: DownloadsResponse = { items: [], dir: "", ffmpeg: true, active: 0 };
+  private dlBusy = false;
+  private dlPollTimer: number | null = null;
+  private dlAutoTimer: number | null = null;
+  private downloadsLoaded = false;
+  private eventWs: WsClient | null = null;
 
   // 独立版搜索
   private search = {
@@ -169,8 +183,11 @@ export class StageApp {
       onToggleDanmaku: () => this.toggleDanmaku(),
       onSelectQuality: (value) => void this.changeVideoQuality(value),
       onDanmakuSettings: (patch) => this.updateDanmakuSettings(patch),
+      onStartDownload: (quality) => void this.startCurrentDownload(quality),
+      onDownloadAction: (action, id) => void this.handleDownloadAction(action, id),
       onToggleFavorite: () => void this.toggleFavoriteCurrent(),
       onImmersive: () => this.toggleImmersive(),
+      onToggleFullscreen: () => this.toggleFullscreen(),
       onRetry: () => this.retryCurrent(),
       onOpenBili: () => this.openCurrentInBili(),
     });
@@ -239,6 +256,8 @@ export class StageApp {
         onSaveSessdata: (value) => void this.saveSessdata(value),
         onClearSessdata: () => void this.saveSessdata(""),
         onSettingsPatch: (patch) => void this.patchSettings(patch),
+        onDownloadAction: (action, id) => void this.handleDownloadAction(action, id),
+        onRefreshDownloads: () => void this.refreshDownloads(true),
         onClosePanel: () => this.closePanelInternal(),
         onGoExplore: () => {
           this.closePanelInternal();
@@ -269,6 +288,8 @@ export class StageApp {
 
     window.addEventListener("resize", () => this.engine.resize());
     window.addEventListener("keydown", this.onKeyDown);
+    document.addEventListener("fullscreenchange", this.onFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", this.onFullscreenChange as EventListener);
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObs = new ResizeObserver(() => this.engine.resize());
       this.resizeObs.observe(this.stageRoot);
@@ -276,8 +297,10 @@ export class StageApp {
 
     this.updateShell();
     void this.bootstrapState();
+    void this.refreshDownloads(false);
     void this.loadFeed(this.category, false);
     if (this.embed) this.connectHost();
+    else this.connectStandaloneEvents();
   }
 
   private async loadCategories() {
@@ -315,6 +338,16 @@ export class StageApp {
     ws.connect();
   }
 
+  /** 独立网页版也接上本地后端的 WS 广播，用于实时接收下载任务进度。 */
+  private connectStandaloneEvents() {
+    const ws = new WsClient(wsUrl());
+    this.eventWs = ws;
+    ws.onMessage = (msg) => {
+      if (msg && msg.type === "downloads") this.applyDownloads(msg as DownloadsResponse);
+    };
+    ws.connect();
+  }
+
   // ------------------------------------------------------------------
   // 宿主（CPUI）消息
   // ------------------------------------------------------------------
@@ -341,6 +374,7 @@ export class StageApp {
           ...(typeof s.danmaku_speed === "number" ? { danmaku_speed: s.danmaku_speed } : {}),
           ...(typeof s.danmaku_density === "string" ? { danmaku_density: s.danmaku_density } : {}),
           ...(typeof s.danmaku_area === "string" ? { danmaku_area: s.danmaku_area } : {}),
+          ...(typeof s.download_dir === "string" ? { download_dir: s.download_dir } : {}),
         };
         this.applyPublicSettings(next);
         // 宿主（CPUI 原生设置页）改了视频清晰度：正在放映厅时按新清晰度重载当前视频
@@ -375,6 +409,12 @@ export class StageApp {
       case "layout":
         this.setImmersive(!!msg.immersive, true);
         break;
+      case "downloads":
+        this.applyDownloads(msg as DownloadsResponse);
+        break;
+      case "fullscreen":
+        this.applyFullscreen(!!msg.on, true);
+        break;
       default:
         break;
     }
@@ -402,6 +442,8 @@ export class StageApp {
       const value = !!msg.value;
       const card = this.cinema.getInfo()?.video ?? this.currentCard;
       if (card) this.setLocalFavorite(card, value);
+    } else if (action === "toggle_fullscreen") {
+      this.toggleFullscreen();
     }
   }
 
@@ -419,6 +461,7 @@ export class StageApp {
     if (this.shell) {
       if (this.panel === "favorites") this.shell.renderFavorites(this.favorites);
       else if (this.panel === "history") this.shell.renderHistory(this.history);
+      else if (this.panel === "downloads") this.shell.renderDownloads(this.downloadsPayload());
       else if (this.panel === "settings") this.shell.renderSettings(this.settingsPayload());
     }
     this.refreshFavoriteUi();
@@ -460,6 +503,7 @@ export class StageApp {
     if (patch.danmaku !== undefined) local.danmaku = patch.danmaku;
     if (patch.volume !== undefined) local.volume = patch.volume;
     if (patch.video_quality !== undefined) local.video_quality = normalizeQualityPref(patch.video_quality);
+    if (patch.download_dir !== undefined) local.download_dir = patch.download_dir;
     const dmPatch: Partial<DanmakuSettings> = {};
     if (patch.danmaku_opacity !== undefined) dmPatch.opacity = patch.danmaku_opacity;
     if (patch.danmaku_scale !== undefined) dmPatch.scale = patch.danmaku_scale;
@@ -706,6 +750,14 @@ export class StageApp {
     this.cinemaOv.setVideo(card, this.isFavorite(card.bvid));
     this.cinemaOv.setQuality("解析中…");
     this.cinemaOv.setQualityOptions([], quality);
+    this.cinemaOv.setDownloadData({
+      bvid: card.bvid,
+      qualities: [],
+      jobs: this.downloads.items,
+      dir: this.downloads.dir,
+      ffmpeg: this.downloads.ffmpeg,
+      busy: this.dlBusy,
+    });
     this.cinemaOv.setVolumeState(this.settings.volume, this.cinema.isMuted());
     this.cinema.clearMedia();
     this.cinema.setPoster(card.pic);
@@ -725,8 +777,19 @@ export class StageApp {
       }
       const playInfo = await api.play(card.bvid, detail.cid || merged.cid || undefined, quality);
       if (token !== this.openToken) return;
-      this.cinemaOv.setQuality(playInfo.quality_label || "高清 720P");
+      const actualBadges: string[] = [];
+      if (playInfo.hdr) actualBadges.push("HDR");
+      if (playInfo.dolby_vision) actualBadges.push("杜比视界");
+      this.cinemaOv.setQuality(playInfo.quality_label || "高清 720P", actualBadges);
       this.cinemaOv.setQualityOptions(this.buildQualityMenu(playInfo), quality);
+      this.cinemaOv.setDownloadData({
+        bvid: card.bvid,
+        qualities: this.buildDownloadQualities(playInfo),
+        jobs: this.downloads.items,
+        dir: this.downloads.dir,
+        ffmpeg: this.downloads.ffmpeg,
+        busy: this.dlBusy,
+      });
       this.cinemaOv.setLoading(true, "正在接入视频流…", "视频流经本地代理转发 · 正在预热曲面巨幕");
 
       api
@@ -755,12 +818,39 @@ export class StageApp {
     }
   }
 
-  /** 由 playurl 返回的可用档位生成清晰度菜单（auto + 当前稿件真实支持的 1080/720/480/360）。 */
+  /** 由后端探测的完整清晰度目录生成清晰度菜单（含 HDR / 杜比视界 / 4K / 60帧 / 8K 徽标与权限提示）。 */
   private buildQualityMenu(playInfo: PlayInfo): QualityMenuItem[] {
     const items: QualityMenuItem[] = [{ value: "auto", label: "自动（最高可得）" }];
+    const actualSlug = qualitySlugForQn(playInfo.quality);
+    const qualities = Array.isArray(playInfo.qualities) ? playInfo.qualities : [];
+    if (qualities.length > 0) {
+      const curQn = playInfo.quality;
+      for (const q of qualities) {
+        const tags = [...(q.tags || [])];
+        if (q.needs_merge && q.downloadable && !tags.some((t) => t.includes("合流"))) tags.push("需合流");
+        let note = q.note || "";
+        if (q.downloadable && note.includes("合流")) note = "";
+        if (!q.playable) {
+          if (q.downloadable && q.needs_merge) note = "仅下载可用（DASH 合流）";
+          else if (!note) note = "当前不可播放";
+        }
+        items.push({
+          value: qualityPrefForQn(q.qn),
+          label: q.label,
+          tags,
+          note: note || undefined,
+          disabled: !q.playable,
+          current: q.qn === curQn || q.short === actualSlug,
+        });
+      }
+      if (actualSlug && !items.some((it) => it.value === actualSlug || it.current)) {
+        items.push({ value: actualSlug, label: `${actualSlug}P`, current: true });
+      }
+      return items;
+    }
+    // 兜底：旧后端未返回 qualities 时仍按 accept 列表展示基础档位
     const accept = Array.isArray(playInfo.accept_quality) ? playInfo.accept_quality : [];
     const desc = Array.isArray(playInfo.accept_description) ? playInfo.accept_description : [];
-    const actualSlug = qualitySlugForQn(playInfo.quality);
     const seen = new Set<string>(["auto"]);
     const supported = new Set([80, 64, 32, 16]);
     for (let i = 0; i < accept.length; i++) {
@@ -772,7 +862,6 @@ export class StageApp {
       const text = (desc[i] || "").trim() || `${slug}P`;
       items.push({ value: slug, label: text, current: slug === actualSlug });
     }
-    // 极端情况下上游没返回 accept 列表：补全常见档位
     if (items.length === 1) {
       for (const [slug, label] of [
         ["1080", "高清 1080P"],
@@ -786,6 +875,37 @@ export class StageApp {
       items.push({ value: actualSlug, label: `${actualSlug}P`, current: true });
     }
     return items;
+  }
+
+  /** 由完整清晰度目录生成下载面板的清晰度选项（auto + 每档是否可下 / 需合流 / 需登录提示）。 */
+  private buildDownloadQualities(playInfo: PlayInfo): DownloadQualityItem[] {
+    const out: DownloadQualityItem[] = [
+      { value: "auto", label: "自动（最高可下载档）", tags: ["自动"], note: "按当前账号权限自动选择单文件或 DASH 合流" },
+    ];
+    const qualities = Array.isArray(playInfo.qualities) ? playInfo.qualities : [];
+    if (qualities.length > 0) {
+      for (const q of qualities) {
+        const tags = [...(q.tags || [])];
+        let note = "";
+        let disabled = false;
+        if (q.downloadable) {
+          note = q.needs_merge ? (this.downloads.ffmpeg ? "DASH 音视频合流" : "DASH（无 ffmpeg 时自动改用单文件）") : "单文件 MP4 直下";
+          if (q.needs_merge && !tags.includes("DASH")) tags.push("DASH");
+        } else {
+          disabled = true;
+          note = q.note || (q.playable ? "需登录 / 大会员" : "当前账号不可下载");
+        }
+        out.push({ value: qualityPrefForQn(q.qn), label: q.label, tags, note, disabled });
+      }
+      return out;
+    }
+    const accept = Array.isArray(playInfo.accept_quality) ? playInfo.accept_quality : [];
+    const desc = Array.isArray(playInfo.accept_description) ? playInfo.accept_description : [];
+    for (let i = 0; i < accept.length; i++) {
+      const qn = accept[i];
+      out.push({ value: qualityPrefForQn(qn), label: (desc[i] || "").trim() || `${qualityShortForQn(qn)}P`, tags: [] });
+    }
+    return out;
   }
 
   /** 在放映厅内按新清晰度重载当前视频（保留播放进度与播放状态）。 */
@@ -805,7 +925,20 @@ export class StageApp {
     this.settings = { ...this.settings, video_quality: quality };
     this.applyPublicSettings(this.settings);
     if (!this.embed) {
-      const label = quality === "auto" ? "自动（最高可得）" : `${quality}P`;
+      const label =
+        quality === "auto"
+          ? "自动（最高可得）"
+          : /^qn\d+$/.test(quality)
+            ? `${qualityShortForQn(Number(quality.slice(2)))}P`
+            : quality === "hdr"
+              ? "真彩 HDR"
+              : quality === "dolby"
+                ? "杜比视界"
+                : quality === "4k"
+                  ? "4K 超清"
+                  : quality === "8k"
+                    ? "8K 超高清"
+                    : `${quality}P`;
       this.showStageToast(`视频清晰度已切换为 ${label}`);
     }
     void api
@@ -1034,6 +1167,190 @@ export class StageApp {
   }
 
   // ------------------------------------------------------------------
+  // 真全屏（独立版 Fullscreen API / 嵌入版交给 CPUI 原生窗口）
+  // ------------------------------------------------------------------
+
+  private toggleFullscreen() {
+    if (this.embed) {
+      this.sendHost({ type: "request_fullscreen", value: !this.fullscreen });
+      return;
+    }
+    if (!this.fullscreen) {
+      const el = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+      const req = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (!req) {
+        this.showStageToast("当前浏览器不支持全屏 API", true);
+        return;
+      }
+      try {
+        const p = req.call(el) as Promise<void> | void;
+        if (p && typeof (p as Promise<void>).catch === "function") {
+          (p as Promise<void>).catch(() => {
+            this.applyFullscreen(false, false);
+            this.showStageToast("浏览器拒绝了全屏请求，请先点击页面再按 F", true);
+          });
+        }
+      } catch {
+        this.applyFullscreen(false, false);
+        this.showStageToast("进入全屏失败", true);
+      }
+    } else {
+      const exit = document.exitFullscreen || (document as Document & { webkitExitFullscreen?: () => Promise<void> }).webkitExitFullscreen;
+      if (document.fullscreenElement && exit) {
+        try {
+          void Promise.resolve(exit.call(document)).catch(() => undefined);
+        } catch {
+          /* 忽略退出异常，fullscreenchange 会同步状态 */
+        }
+      } else {
+        this.applyFullscreen(false, false);
+      }
+    }
+  }
+
+  private onFullscreenChange = () => {
+    const el = document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element }).webkitFullscreenElement;
+    if (this.embed) return;
+    this.applyFullscreen(!!el, true);
+  };
+
+  private applyFullscreen(on: boolean, fromHost: boolean) {
+    this.fullscreen = on;
+    if (!this.embed) {
+      document.documentElement.classList.toggle("fs-shell", on);
+    }
+    this.cinemaOv.setFullscreen(on);
+    this.updateShell();
+    window.setTimeout(() => this.engine.resize(), 90);
+    void fromHost;
+  }
+
+  // ------------------------------------------------------------------
+  // 下载：状态同步、开始下载、任务操作
+  // ------------------------------------------------------------------
+
+  private downloadsPayload() {
+    return {
+      items: this.downloads.items,
+      dir: this.downloads.dir,
+      ffmpeg: this.downloads.ffmpeg,
+      active: this.downloads.active,
+      defaultDir: this.settings.download_dir,
+      bvid: this.cinema.getInfo()?.video.bvid ?? this.currentCard?.bvid ?? "",
+    };
+  }
+
+  private applyDownloads(resp: Partial<DownloadsResponse>) {
+    const items = Array.isArray(resp.items) ? resp.items : this.downloads.items;
+    const liveActive = items.filter((j) => ["queued", "resolving", "downloading", "merging"].includes(j.status)).length;
+    this.downloads = {
+      items,
+      dir: typeof resp.dir === "string" ? resp.dir : this.downloads.dir,
+      ffmpeg: typeof resp.ffmpeg === "boolean" ? resp.ffmpeg : this.downloads.ffmpeg,
+      active: typeof resp.active === "number" ? resp.active : liveActive,
+    };
+    this.downloadsLoaded = true;
+    this.syncDownloadUi();
+    if (this.downloads.active > 0 || liveActive > 0) this.ensureDownloadPolling();
+  }
+
+  private syncDownloadUi() {
+    const bvid = this.cinema.getInfo()?.video.bvid ?? this.currentCard?.bvid ?? "";
+    this.cinemaOv.setDownloadData({
+      bvid,
+      jobs: this.downloads.items,
+      dir: this.downloads.dir,
+      ffmpeg: this.downloads.ffmpeg,
+      busy: this.dlBusy,
+    });
+    if (this.shell && this.panel === "downloads") this.shell.renderDownloads(this.downloadsPayload());
+  }
+
+  /** 兜底轮询：WS 广播丢失或断线时仍能保持下载进度更新，全部任务结束后自动停止。 */
+  private ensureDownloadPolling() {
+    if (this.dlPollTimer !== null) return;
+    this.dlPollTimer = window.setInterval(() => {
+      void this.refreshDownloads(false, true);
+    }, 900);
+  }
+
+  private stopDownloadPollingIfIdle() {
+    const active = this.downloads.items.some((j) => ["queued", "resolving", "downloading", "merging"].includes(j.status));
+    if (!active && this.dlPollTimer !== null) {
+      window.clearInterval(this.dlPollTimer);
+      this.dlPollTimer = null;
+    }
+  }
+
+  private async refreshDownloads(showError = false, fromPoll = false) {
+    try {
+      const resp = await api.downloads();
+      this.applyDownloads(resp);
+      if (fromPoll) this.stopDownloadPollingIfIdle();
+    } catch (err) {
+      if (showError) this.showStageToast(`读取下载列表失败：${err instanceof Error ? err.message : "网络错误"}`, true);
+      if (fromPoll && this.dlPollTimer !== null) {
+        window.clearInterval(this.dlPollTimer);
+        this.dlPollTimer = null;
+      }
+    }
+  }
+
+  private async startCurrentDownload(quality: string) {
+    const card = this.currentCard;
+    if (!card || this.dlBusy) return;
+    this.dlBusy = true;
+    this.syncDownloadUi();
+    try {
+      const job = await api.startDownload({
+        bvid: card.bvid,
+        cid: this.cinema.getInfo()?.video.cid ?? card.cid ?? undefined,
+        title: card.title,
+        author: card.author,
+        cover: card.pic,
+        quality,
+      });
+      this.showStageToast(`已加入下载队列：${truncate(job.title || card.title, 24)}（${job.quality_label || quality}）`);
+      await this.refreshDownloads(false);
+    } catch (err) {
+      this.showStageToast(`创建下载任务失败：${err instanceof Error ? err.message : "网络错误"}`, true);
+    } finally {
+      this.dlBusy = false;
+      this.syncDownloadUi();
+    }
+  }
+
+  private async handleDownloadAction(action: string, id?: string) {
+    try {
+      if (action === "open-dir" || action === "reveal") {
+        const res = await api.revealDownload(id);
+        if (!res.ok) this.showStageToast(`无法打开下载位置：${res.error || "系统拒绝"}`, true);
+        return;
+      }
+      if (action === "remove" || action === "remove-file") {
+        if (!id) return;
+        const deleteFile = action === "remove-file";
+        const resp = await api.removeDownload(id, deleteFile);
+        this.applyDownloads(resp);
+        this.showStageToast(deleteFile ? "已删除本地文件与记录" : "已移除下载记录");
+        return;
+      }
+      if (action === "cancel" && id) {
+        const resp = await api.cancelDownload(id);
+        this.applyDownloads(resp);
+        this.showStageToast("正在取消下载…");
+      } else if (action === "retry" && id) {
+        const resp = await api.retryDownload(id);
+        this.applyDownloads(resp);
+        this.ensureDownloadPolling();
+        this.showStageToast("已重新开始下载");
+      }
+    } catch (err) {
+      this.showStageToast(`下载操作失败：${err instanceof Error ? err.message : "网络错误"}`, true);
+    }
+  }
+
+  // ------------------------------------------------------------------
   // 独立网页版：面板与壳交互
   // ------------------------------------------------------------------
 
@@ -1103,9 +1420,21 @@ export class StageApp {
       void this.openHistoryPanel();
       return;
     }
+    if (page === "downloads") {
+      void this.openDownloadsPanel();
+      return;
+    }
     if (page === "settings") {
       void this.openSettingsPanel();
     }
+  }
+
+  private async openDownloadsPanel() {
+    if (!this.shell) return;
+    this.setPanel("downloads");
+    this.shell.renderDownloads(this.downloadsPayload());
+    await this.refreshDownloads(false);
+    if (this.panel === "downloads") this.shell.renderDownloads(this.downloadsPayload());
   }
 
   private async openFavoritesPanel() {
@@ -1404,8 +1733,14 @@ export class StageApp {
         break;
       case "settings":
         title = "设置";
-        subtitle = "账号登录态 · 3D 舞台画质 · 关于";
+        subtitle = "账号登录态 · 3D 舞台画质 · 下载目录 · 关于";
         break;
+      case "downloads": {
+        title = "下载管理";
+        const active = this.downloads.items.filter((j) => ["queued", "resolving", "downloading", "merging"].includes(j.status)).length;
+        subtitle = `${this.downloads.items.length} 个任务${active ? ` · ${active} 个进行中` : ""} · ${this.downloads.ffmpeg ? "支持 DASH 音视频合流" : "未检测到 ffmpeg（仅单文件直下）"}`;
+        break;
+      }
     }
     this.shell.updateChrome({
       page,
@@ -1414,6 +1749,7 @@ export class StageApp {
       subtitle,
       favoritesCount: this.favorites.length,
       historyCount: this.history.length,
+      downloadsCount: this.downloads.items.length,
       immersive: this.immersive,
       player: this.buildPlayerState(),
     });
@@ -1525,6 +1861,9 @@ export class StageApp {
         this.toggleDanmaku();
       } else if (e.key === "f" || e.key === "F") {
         e.preventDefault();
+        this.toggleFullscreen();
+      } else if (e.key === "i" || e.key === "I") {
+        e.preventDefault();
         this.toggleImmersive();
       } else if (e.key === "m" || e.key === "M") {
         e.preventDefault();
@@ -1532,7 +1871,11 @@ export class StageApp {
       } else if (e.key === "Escape") {
         e.preventDefault();
         if (this.cinemaOv.closeMenus()) {
-          /* 先关闭清晰度菜单 / 弹幕设置弹层 */
+          /* 先关闭清晰度菜单 / 弹幕设置 / 下载弹层 */
+        } else if (this.fullscreen) {
+          if (this.embed) this.toggleFullscreen();
+          else if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+          else this.applyFullscreen(false, false);
         } else if (this.immersive) this.toggleImmersive();
         else this.backToExplore(true);
       }
@@ -1555,7 +1898,11 @@ export class StageApp {
     cancelAnimationFrame(this.raf);
     this.resizeObs?.disconnect();
     window.removeEventListener("keydown", this.onKeyDown);
+    document.removeEventListener("fullscreenchange", this.onFullscreenChange);
+    document.removeEventListener("webkitfullscreenchange", this.onFullscreenChange as EventListener);
+    if (this.dlPollTimer !== null) window.clearInterval(this.dlPollTimer);
     this.ws?.close();
+    this.eventWs?.close();
     this.danmaku.clear();
     this.cinema.dispose();
     this.explore.dispose();

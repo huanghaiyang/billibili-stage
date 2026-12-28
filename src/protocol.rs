@@ -446,6 +446,147 @@ pub struct VideoDetail {
     pub fetched_at: i64,
 }
 
+/// 一个本地视频下载任务。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DownloadJob {
+    pub id: String,
+    pub bvid: String,
+    #[serde(default)]
+    pub cid: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover: String,
+    /// 创建任务时选定的保存目录（重试时刷新为当前设置；用于在切换下载目录后仍能安全删除旧成片）。
+    #[serde(default)]
+    pub dir: String,
+    /// 实际下载的清晰度编号 qn。
+    #[serde(default)]
+    pub qn: u32,
+    #[serde(default)]
+    pub quality_label: String,
+    /// queued / resolving / downloading / merging / done / error / canceled
+    #[serde(default)]
+    pub status: String,
+    /// 当前阶段中文说明（解析地址 / 下载视频 / 下载音频 / 合流中 / 已完成…）
+    #[serde(default)]
+    pub phase: String,
+    /// 总进度 0.0 ~ 1.0；总大小未知时按已下载字节估算（-1 表示未知）。
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub downloaded: u64,
+    #[serde(default)]
+    pub total: u64,
+    /// 实时速度（字节/秒）。
+    #[serde(default)]
+    pub speed: u64,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub note: String,
+    /// 是否使用「自动（最高可得）」解析；用于失败/取消后重试。
+    #[serde(default)]
+    pub auto: bool,
+    #[serde(default)]
+    pub needs_merge: bool,
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub dolby_vision: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DownloadsResponse {
+    pub items: Vec<DownloadJob>,
+    /// 当前下载目录（默认 `<data_dir>/downloads`，可在设置中修改）。
+    #[serde(default)]
+    pub dir: String,
+    /// 是否找到可用的 ffmpeg（DASH 音视频合流需要）。
+    #[serde(default)]
+    pub ffmpeg: bool,
+    /// 正在进行的任务数。
+    #[serde(default)]
+    pub active: usize,
+}
+
+/// `POST /api/downloads` 请求体。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DownloadRequest {
+    pub bvid: String,
+    #[serde(default)]
+    pub cid: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover: String,
+    /// 清晰度偏好：auto / 720 / 480 / qn125 / HDR 等（与播放清晰度偏好同一套写法）。
+    #[serde(default)]
+    pub quality: Option<String>,
+    /// 直接指定 qn（优先级高于 quality）。
+    #[serde(default)]
+    pub qn: Option<u32>,
+}
+
+/// 单个清晰度档位的真实可用性信息（来自 B 站 PC 端 `fnval=4048` 播放元数据）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct QualityOption {
+    /// B 站清晰度编号 qn（16/32/64/80/112/116/120/125/126/127）。
+    pub qn: u32,
+    /// 展示名（优先取 accept_description，如「高清 1080P60」「真彩 HDR」「杜比视界」）。
+    pub label: String,
+    /// 短名（360P / 720P / 1080P / 4K / HDR / 杜比视界 / 8K）。
+    pub short: String,
+    /// accept_description 原始展示名。
+    #[serde(default)]
+    pub description: String,
+    /// support_formats.new_description（如「1080P 60帧」「4K 超高清」）。
+    #[serde(default)]
+    pub format_label: String,
+    /// 角标（如「高码率」「60帧」）。
+    #[serde(default)]
+    pub superscript: String,
+    /// 该档位可用编码（avc1 / hvc1 / av01 / dvh1）。
+    #[serde(default)]
+    pub codecs: Vec<String>,
+    /// 是否 HDR 档位（哔哩哔哩「HDR 真彩」/ qn=125）。
+    #[serde(default)]
+    pub hdr: bool,
+    /// 是否杜比视界（qn=126 / dvh1 编码）。
+    #[serde(default)]
+    pub dolby_vision: bool,
+    /// 是否 8K（qn=127）。
+    #[serde(default)]
+    pub eight_k: bool,
+    /// 当前登录态下能否直接播放（走现有单文件 MP4 / DASH 兜底）。
+    #[serde(default)]
+    pub playable: bool,
+    /// 当前登录态下能否下载到这一档（单文件直下或 DASH 音视频合流）。
+    #[serde(default)]
+    pub downloadable: bool,
+    /// 下载是否需音视频合流（仅 DASH 提供，需要 ffmpeg）。
+    #[serde(default)]
+    pub needs_merge: bool,
+    /// 不可用原因 / 下载方式提示（「需登录」「需大会员」「需登录 · 大会员」等）。
+    #[serde(default)]
+    pub note: String,
+    /// 展示用徽标：HDR / 杜比视界 / 4K / 60帧 / 高码率 / 8K / 杜比音效。
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlayInfo {
     pub bvid: String,
@@ -464,6 +605,21 @@ pub struct PlayInfo {
     pub accept_quality: Vec<u32>,
     pub accept_description: Vec<String>,
     pub logged_in: bool,
+    /// 本视频完整清晰度目录（含当前账号不可播 / 需登录 / 需大会员的高档位）。
+    #[serde(default)]
+    pub qualities: Vec<QualityOption>,
+    /// 是否支持 HDR（任意档位为 HDR 真彩）。
+    #[serde(default)]
+    pub hdr: bool,
+    /// 是否支持杜比视界。
+    #[serde(default)]
+    pub dolby_vision: bool,
+    /// 是否提供杜比音效音轨。
+    #[serde(default)]
+    pub dolby_audio: bool,
+    /// 汇总徽标：HDR / 杜比视界 / 8K / 4K / 60帧 / 高码率 / 杜比音效。
+    #[serde(default)]
+    pub support_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -525,6 +681,9 @@ pub struct Settings {
     /// 弹幕显示区域：full（全屏）/ half（上半屏）
     #[serde(default = "default_danmaku_area")]
     pub danmaku_area: String,
+    /// 下载目录；留空表示默认 `<data_dir>/downloads`。
+    #[serde(default)]
+    pub download_dir: String,
 }
 
 fn default_quality() -> String {
@@ -555,23 +714,49 @@ fn default_danmaku_area() -> String {
     "full".into()
 }
 
-/// 把清晰度偏好（auto / 1080 / 720 / 480 / 360，或带 p 后缀）解析成 B 站 `qn`。
+/// 把清晰度偏好（auto / 1080 / 720 / 480 / 360，或 qn 数字 / qn125 / hdr / 4k / 8k 等）解析成 B 站 `qn`。
 /// `auto`（以及空串）请求 80，由 B 站按当前登录态返回实际可得的最高清晰度。
 pub fn parse_quality_pref(raw: &str) -> Option<u32> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => Some(80),
-        "1080" | "1080p" | "80" | "112" => Some(80),
+    let lower = raw.trim().to_ascii_lowercase();
+    let s = lower.trim();
+    let direct = match s {
+        "" | "auto" | "1080" | "1080p" | "80" => Some(80),
         "720" | "720p" | "64" => Some(64),
         "480" | "480p" | "32" => Some(32),
         "360" | "360p" | "16" => Some(16),
+        "112" | "1080p+" | "1080plus" | "高码率" => Some(112),
+        "116" | "1080p60" | "60fps" => Some(116),
+        "120" | "4k" => Some(120),
+        "125" | "hdr" => Some(125),
+        "126" | "dolby" | "dolbyvision" => Some(126),
+        "127" | "8k" => Some(127),
         _ => None,
+    };
+    if direct.is_some() {
+        return direct;
+    }
+    let digit = s.strip_prefix("qn").unwrap_or(s);
+    digit
+        .parse::<u32>()
+        .ok()
+        .filter(|q| matches!(q, 16 | 32 | 64 | 80 | 112 | 116 | 120 | 125 | 126 | 127))
+}
+
+/// 把 `qn` 归一成设置里保存的清晰度偏好（16/32/64/80 用 360/480/720/1080，其他档位用 `qn<数字>`）。
+pub fn quality_pref_for_qn(qn: u32) -> String {
+    match qn {
+        16 => "360".into(),
+        32 => "480".into(),
+        64 => "720".into(),
+        80 => "1080".into(),
+        other => format!("qn{other}"),
     }
 }
 
 /// 把 `qn` 归一成设置里保存的清晰度偏好 slug；不认识的清晰度返回 `None`。
 pub fn quality_slug_for_qn(qn: u32) -> Option<&'static str> {
     match qn {
-        80 | 112 | 116 | 120 => Some("1080"),
+        80 | 112 | 116 | 120 | 125 | 126 | 127 => Some("1080"),
         64 => Some("720"),
         32 => Some("480"),
         16 => Some("360"),
@@ -593,6 +778,7 @@ impl Default for Settings {
             danmaku_speed: default_danmaku_speed(),
             danmaku_density: default_danmaku_density(),
             danmaku_area: default_danmaku_area(),
+            download_dir: String::new(),
         }
     }
 }
@@ -611,6 +797,7 @@ pub struct PublicSettings {
     pub danmaku_speed: f64,
     pub danmaku_density: String,
     pub danmaku_area: String,
+    pub download_dir: String,
 }
 
 impl From<&Settings> for PublicSettings {
@@ -633,6 +820,7 @@ impl From<&Settings> for PublicSettings {
             danmaku_speed: s.danmaku_speed,
             danmaku_density: s.danmaku_density.clone(),
             danmaku_area: s.danmaku_area.clone(),
+            download_dir: s.download_dir.clone(),
         }
     }
 }
@@ -661,6 +849,8 @@ pub struct SettingsPatch {
     pub danmaku_density: Option<String>,
     #[serde(default)]
     pub danmaku_area: Option<String>,
+    #[serde(default)]
+    pub download_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -794,7 +984,18 @@ mod tests {
         assert_eq!(parse_quality_pref("720"), Some(64));
         assert_eq!(parse_quality_pref("480p"), Some(32));
         assert_eq!(parse_quality_pref("360"), Some(16));
-        assert_eq!(parse_quality_pref("8k"), None);
+        // 扩展档位：高码率 / 60帧 / 4K / HDR / 杜比视界 / 8K
+        assert_eq!(parse_quality_pref("1080p+"), Some(112));
+        assert_eq!(parse_quality_pref("qn116"), Some(116));
+        assert_eq!(parse_quality_pref("4K"), Some(120));
+        assert_eq!(parse_quality_pref("HDR"), Some(125));
+        assert_eq!(parse_quality_pref("dolby"), Some(126));
+        assert_eq!(parse_quality_pref("8k"), Some(127));
+        assert_eq!(parse_quality_pref("999"), None);
+        assert_eq!(parse_quality_pref("nope"), None);
+        assert_eq!(quality_pref_for_qn(16), "360");
+        assert_eq!(quality_pref_for_qn(80), "1080");
+        assert_eq!(quality_pref_for_qn(125), "qn125");
         assert_eq!(quality_slug_for_qn(64), Some("720"));
         assert_eq!(quality_slug_for_qn(112), Some("1080"));
         assert_eq!(quality_slug_for_qn(999), None);
@@ -804,5 +1005,6 @@ mod tests {
         assert!((s.danmaku_opacity - 0.85).abs() < 1e-9);
         assert_eq!(s.danmaku_density, "normal");
         assert_eq!(s.danmaku_area, "full");
+        assert_eq!(s.download_dir, "");
     }
 }

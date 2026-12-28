@@ -12,8 +12,8 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::protocol::{
-    AccountInfo, CommentItem, CommentsResponse, PlayInfo, RelatedResponse, SearchResponse,
-    VideoCard, VideoDetail, VideoPage,
+    AccountInfo, CommentItem, CommentsResponse, PlayInfo, QualityOption, RelatedResponse,
+    SearchResponse, VideoCard, VideoDetail, VideoPage,
 };
 use crate::util::{clean_desc, format_count, normalize_pic, now_ts, strip_html};
 
@@ -25,7 +25,7 @@ const WBI_MIXIN_TABLE: [usize; 64] = [
     54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ];
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BiliError {
     #[error("网络请求失败：{0}")]
     Network(String),
@@ -94,6 +94,20 @@ impl BiliClient {
 
     pub fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// 视频/音频流下载请求：附带 B 站 Referer、Origin 与当前 Cookie（用于带登录态的高清晰度 DASH 流）。
+    pub async fn media_get(&self, url: &str) -> reqwest::RequestBuilder {
+        let cookie = self.cookie_header().await;
+        let mut req = self
+            .media_http
+            .get(url)
+            .header("Referer", "https://www.bilibili.com/")
+            .header("Origin", "https://www.bilibili.com");
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie);
+        }
+        req
     }
 
     async fn cookie_header(&self) -> String {
@@ -437,23 +451,43 @@ impl BiliClient {
     ///   此时经 `view.redirect_url` 解析 `ep_id`，改走 `/pgc/player/web/playurl`（无 `fnval` 时返回带音轨的 MP4）。
     /// - 普通稿件若只下发 DASH/FLV（`durl` 为空），同样先退回不带 `fnval` 的 html5 单文件 MP4，最后才用 DASH 兜底。
     /// - 每段同时收集 `backup_url` 备用 CDN 地址，交给 `/api/media` 在首选 CDN 失败时重试。
-    /// - `qn` 为期望清晰度（16/32/64/80；0 视为 80 自动），B 站会按当前登录态返回实际可得的最高画质。
+    /// - `qn` 为期望清晰度（16/32/64/80/112/116/120/125/126/127；0 视为 80 自动），B 站会按当前登录态返回实际可得的最高画质。
+    /// - 最后追加一次 PC 端 `fnval=4048` 元数据探测，把本视频完整清晰度目录与 HDR / 杜比视界 / 4K / 8K 标记写入 `qualities`。
     pub async fn playurl(&self, bvid: &str, cid: u64, qn: u32) -> Result<PlayInfo, BiliError> {
-        let qn = if qn == 0 { 80 } else { qn.min(120) };
+        let qn = if qn == 0 { 80 } else { qn.min(127) };
         let _ = self.ensure_session().await;
         let cookie = self.cookie_header().await;
         let logged_in = !self.sessdata.read().await.is_empty();
 
         let archive = self.archive_playurl(bvid, cid, qn, &cookie, logged_in).await;
-        if let Ok(info) = &archive {
+        let mut result = if let Ok(info) = &archive {
             if !info.urls.is_empty() {
-                return Ok(info.clone());
+                Ok(info.clone())
+            } else {
+                self.playurl_pgc_fallback(bvid, cid, qn, &cookie, logged_in, &archive).await
             }
+        } else {
+            self.playurl_pgc_fallback(bvid, cid, qn, &cookie, logged_in, &archive).await
+        };
+        if let Ok(info) = &mut result {
+            self.enrich_quality_catalog(bvid, cid, &cookie, info).await;
         }
+        result
+    }
 
+    /// `playurl` 的 PGC 回退分支：`archive_playurl` 失败或无直链时按 `ep_id` 走 `/pgc/player/web/playurl`。
+    async fn playurl_pgc_fallback(
+        &self,
+        bvid: &str,
+        cid: u64,
+        qn: u32,
+        cookie: &str,
+        logged_in: bool,
+        archive: &Result<PlayInfo, BiliError>,
+    ) -> Result<PlayInfo, BiliError> {
         // PGC 回退：view 接口的 redirect_url 指向 /bangumi/play/ep<id>
-        let pgc_err = match self.ep_id_of(bvid, &cookie).await {
-            Some(ep_id) => match self.pgc_playurl(bvid, ep_id, cid, qn, &cookie, logged_in).await {
+        let pgc_err = match self.ep_id_of(bvid, cookie).await {
+            Some(ep_id) => match self.pgc_playurl(bvid, ep_id, cid, qn, cookie, logged_in).await {
                 Ok(info) if !info.urls.is_empty() => return Ok(info),
                 Ok(_) => None,
                 Err(e) => Some(e),
@@ -462,16 +496,60 @@ impl BiliClient {
         };
 
         match archive {
-            Ok(info) => Ok(info),
+            Ok(info) => Ok(info.clone()),
             Err(e) => {
                 if matches!(&e, BiliError::Api { code: -404, .. }) {
                     if let Some(pe) = pgc_err {
                         return Err(pe);
                     }
                 }
-                Err(e)
+                Err(e.clone())
             }
         }
+    }
+
+    /// 请求 PC 端完整播放元数据（`fnval=4048`）：拿到 `support_formats`、`accept_quality`、
+    /// DASH 视频/音频流以及杜比/FLAC 音轨信息。PGC 稿件改走 `/pgc/player/web/playurl`。
+    async fn quality_probe_data(&self, bvid: &str, cid: u64, cookie: &str) -> Option<Value> {
+        let url = format!(
+            "{API_BASE}/x/player/playurl?bvid={}&cid={cid}&qn=127&fnval=4048&fnver=0&fourk=1&otype=json",
+            urlencoding::encode(bvid)
+        );
+        if let Ok(v) = self.get_json_with_cookie(&url, cookie, "https://www.bilibili.com/").await {
+            if v["code"].as_i64() == Some(0) {
+                let data = v["data"].clone();
+                if data.get("support_formats").is_some() || data.get("accept_quality").is_some() {
+                    return Some(data);
+                }
+            }
+        }
+        if let Some(ep_id) = self.ep_id_of(bvid, cookie).await {
+            let cid_part = if cid != 0 { format!("&cid={cid}") } else { String::new() };
+            let u = format!(
+                "{API_BASE}/pgc/player/web/playurl?ep_id={ep_id}{cid_part}&qn=127&fnval=4048&fnver=0&fourk=1&otype=json"
+            );
+            if let Ok(v) = self.get_json_with_cookie(&u, cookie, "https://www.bilibili.com/").await {
+                if v["code"].as_i64() == Some(0) {
+                    let data = v["result"].clone();
+                    if data.get("support_formats").is_some() || data.get("accept_quality").is_some() {
+                        return Some(data);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn enrich_quality_catalog(&self, bvid: &str, cid: u64, cookie: &str, info: &mut PlayInfo) {
+        let probe = self.quality_probe_data(bvid, cid, cookie).await;
+        let data = probe.unwrap_or(Value::Null);
+        let (qualities, hdr, dolby_vision, dolby_audio, support_tags) =
+            build_quality_catalog(&data, info);
+        info.qualities = qualities;
+        info.hdr = hdr;
+        info.dolby_vision = dolby_vision;
+        info.dolby_audio = dolby_audio;
+        info.support_tags = support_tags;
     }
 
     /// 普通稿件播放地址（`/x/player/playurl`）。
@@ -1004,11 +1082,366 @@ fn build_playinfo(bvid: &str, cid: u64, data: &Value, logged_in: bool) -> PlayIn
         accept_quality,
         accept_description,
         logged_in,
+        qualities: Vec::new(),
+        hdr: false,
+        dolby_vision: false,
+        dolby_audio: false,
+        support_tags: Vec::new(),
+    }
+}
+
+/// 下载计划中单个媒体流（视频 / 音频 / 单文件分段）的候选地址。
+#[derive(Debug, Clone)]
+pub struct DownloadStream {
+    pub urls: Vec<String>,
+    pub size: u64,
+    pub bandwidth: u64,
+    pub codecs: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum DownloadKind {
+    /// 单文件 MP4（已含音轨，无需合流）；多段时顺序下载后拼接。
+    Single { segments: Vec<DownloadStream> },
+    /// DASH 分离流，需要 ffmpeg 合流为 MP4。
+    Dash { video: DownloadStream, audio: DownloadStream },
+}
+
+/// 一次下载的实际解析结果（真实档位、直链、是否需要合流）。
+#[derive(Debug, Clone)]
+pub struct DownloadPlan {
+    pub quality: u32,
+    pub quality_label: String,
+    pub kind: DownloadKind,
+    pub hdr: bool,
+    pub dolby_vision: bool,
+    pub duration: u32,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
+struct RawDashVideo {
+    qn: u32,
+    codecid: u32,
+    codecs: String,
+    urls: Vec<String>,
+    bandwidth: u64,
+    size: u64,
+}
+
+fn stream_urls_of(v: &Value) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for key in ["baseUrl", "base_url"] {
+        if let Some(u) = v[key].as_str().filter(|s| !s.is_empty()) {
+            if !urls.iter().any(|x| x == u) {
+                urls.push(u.to_string());
+            }
+        }
+    }
+    for key in ["backupUrl", "backup_url"] {
+        if let Some(arr) = v[key].as_array() {
+            for x in arr {
+                if let Some(u) = x.as_str().filter(|s| !s.is_empty()) {
+                    if !urls.iter().any(|x| x == u) {
+                        urls.push(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+    urls.truncate(4);
+    urls
+}
+
+fn parse_dash_videos(probe: &Value) -> Vec<RawDashVideo> {
+    let mut out: Vec<RawDashVideo> = Vec::new();
+    if let Some(arr) = probe["dash"]["video"].as_array() {
+        for v in arr {
+            let qn = v["id"].as_u64().unwrap_or(0) as u32;
+            if qn == 0 {
+                continue;
+            }
+            let urls = stream_urls_of(v);
+            if urls.is_empty() {
+                continue;
+            }
+            out.push(RawDashVideo {
+                qn,
+                codecid: v["codecid"].as_u64().unwrap_or(0) as u32,
+                codecs: v["codecs"].as_str().unwrap_or("").to_string(),
+                urls,
+                bandwidth: v["bandwidth"].as_u64().unwrap_or(0),
+                size: v["size"].as_u64().unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
+fn parse_dash_audios(probe: &Value) -> Vec<DownloadStream> {
+    let mut out: Vec<DownloadStream> = Vec::new();
+    let mut push = |v: &Value| {
+        let urls = stream_urls_of(v);
+        if urls.is_empty() {
+            return;
+        }
+        out.push(DownloadStream {
+            urls,
+            size: v["size"].as_u64().unwrap_or(0),
+            bandwidth: v["bandwidth"].as_u64().unwrap_or(0),
+            codecs: v["codecs"].as_str().unwrap_or("").to_string(),
+        });
+    };
+    if let Some(arr) = probe["dash"]["audio"].as_array() {
+        for a in arr {
+            push(a);
+        }
+    }
+    if let Some(arr) = probe["dash"]["dolby"]["audio"].as_array() {
+        for a in arr {
+            push(a);
+        }
+    }
+    if probe["dash"]["flac"]["audio"].is_object() {
+        push(&probe["dash"]["flac"]["audio"]);
+    }
+    out
+}
+
+/// 同档位多个编码时选择最合适的流：HDR / 杜比视界优先 HEVC / DV，其余优先 AVC 兼容性最好。
+fn video_codec_rank(v: &RawDashVideo, target: u32) -> u8 {
+    let c = v.codecs.to_ascii_lowercase();
+    let is_dv = c.contains("dvh") || c.contains("dolby");
+    let is_hevc = c.contains("hvc") || c.contains("hevc") || v.codecid == 12;
+    let is_av1 = c.contains("av01") || v.codecid == 13;
+    let is_avc = c.contains("avc1") || v.codecid == 7;
+    if target == 125 || target == 126 {
+        if is_dv {
+            0
+        } else if is_hevc {
+            1
+        } else if is_av1 {
+            2
+        } else {
+            3
+        }
+    } else if target == 127 {
+        if is_av1 {
+            0
+        } else if is_hevc {
+            1
+        } else if is_avc {
+            2
+        } else {
+            3
+        }
+    } else if is_avc {
+        0
+    } else if is_hevc {
+        1
+    } else if is_av1 {
+        2
+    } else {
+        3
+    }
+}
+
+fn pick_dash_video(videos: &[RawDashVideo], target: u32, auto: bool) -> Option<RawDashVideo> {
+    if videos.is_empty() {
+        return None;
+    }
+    let mut qns: Vec<u32> = videos.iter().map(|v| v.qn).collect();
+    qns.sort_unstable();
+    qns.dedup();
+    let chosen_qn = if auto {
+        *qns.last()?
+    } else if let Some(q) = qns.iter().rev().find(|q| **q <= target) {
+        *q
+    } else {
+        *qns.first()?
+    };
+    let mut group: Vec<&RawDashVideo> = videos.iter().filter(|v| v.qn == chosen_qn).collect();
+    group.sort_by_key(|v| (video_codec_rank(v, target), std::cmp::Reverse(v.bandwidth)));
+    let best = group[0].clone();
+    Some(best)
+}
+
+fn pick_dash_audio(audios: &[DownloadStream]) -> Option<DownloadStream> {
+    if audios.is_empty() {
+        return None;
+    }
+    let mut idx: Vec<usize> = (0..audios.len()).collect();
+    let is_aac = |a: &DownloadStream| {
+        let c = a.codecs.to_ascii_lowercase();
+        c.contains("mp4a") || c.starts_with("aac")
+    };
+    idx.sort_by_key(|i| {
+        let a = &audios[*i];
+        (if is_aac(a) { 0u8 } else { 1u8 }, std::cmp::Reverse(a.bandwidth))
+    });
+    Some(audios[idx[0]].clone())
+}
+
+fn wish_distance(qn: u32, target: u32) -> (u8, u32) {
+    if qn <= target {
+        (0, target - qn)
+    } else {
+        (1, qn - target)
+    }
+}
+
+impl BiliClient {
+    /// 解析一次下载的真实计划：结合 html5 单文件直链与 PC 端 `fnval=4048` DASH 流，
+    /// 按当前登录态选出最接近期望档位的可用流。
+    ///
+    /// - `auto=true`：自动取当前账号实际可得的最高档（单文件与 DASH 中取 qn 更高者）；
+    /// - `auto=false`：优先精确命中 `wish_qn`，否则取不超过它的最高档，再没有则取最接近的高档；
+    /// - `allow_dash=false`（未找到 ffmpeg）时只接受单文件直下，避免下载出无法合流的分离流。
+    pub async fn download_plan(
+        &self,
+        bvid: &str,
+        cid: u64,
+        wish_qn: u32,
+        auto: bool,
+        allow_dash: bool,
+    ) -> Result<DownloadPlan, BiliError> {
+        let _ = self.ensure_session().await;
+        let cookie = self.cookie_header().await;
+        let request_qn = if auto { 80 } else { wish_qn.clamp(16, 127) };
+        let single_info = match self.playurl(bvid, cid, request_qn).await {
+            Ok(info) => info,
+            Err(e) if request_qn != 80 => self.playurl(bvid, cid, 80).await.map_err(|_| e)?,
+            Err(e) => return Err(e),
+        };
+        let probe = self.quality_probe_data(bvid, cid, &cookie).await.unwrap_or(Value::Null);
+        let (qualities, ..) = build_quality_catalog(&probe, &single_info);
+
+        let single_ok = single_info.format != "dash" && !single_info.urls.is_empty();
+        let single_q = single_ok.then_some(single_info.quality);
+        let dash_videos = parse_dash_videos(&probe);
+        let dash_audios = parse_dash_audios(&probe);
+        let dash_sel = if allow_dash {
+            pick_dash_video(&dash_videos, request_qn, auto)
+        } else {
+            None
+        };
+        let preview = single_info.quality_label.contains("试看");
+        let catalog_of = |qn: u32| qualities.iter().find(|q| q.qn == qn).cloned();
+
+        let mut note = String::new();
+        let use_dash = match (single_q, dash_sel.as_ref()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(sq), Some(dv)) => {
+                if auto {
+                    dv.qn > sq
+                } else if dv.qn == sq {
+                    false
+                } else {
+                    wish_distance(dv.qn, request_qn) < wish_distance(sq, request_qn)
+                }
+            }
+        };
+
+        if use_dash {
+            let dv = dash_sel.expect("dash selected");
+            let Some(audio) = pick_dash_audio(&dash_audios) else {
+                return Err(BiliError::Parse(
+                    "该清晰度的 DASH 流没有可用音轨，无法合流；请选择其他清晰度".into(),
+                ));
+            };
+            let cq = catalog_of(dv.qn);
+            let mut label = cq
+                .as_ref()
+                .map(|q| q.label.clone())
+                .unwrap_or_else(|| quality_label_for(&probe, dv.qn));
+            if preview && !label.contains("试看") {
+                label.push_str(" · 试看");
+            }
+            note.push_str("DASH 音视频合流");
+            if !auto && dv.qn != request_qn {
+                note.push_str(&format!(" · 所选档位不可得，实际 {}", qn_short(dv.qn)));
+            }
+            let duration = if single_info.duration > 0 {
+                single_info.duration
+            } else {
+                let secs = probe["dash"]["duration"].as_f64().unwrap_or(0.0);
+                secs.round() as u32
+            };
+            let video_stream = DownloadStream {
+                urls: dv.urls.clone(),
+                size: dv.size,
+                bandwidth: dv.bandwidth,
+                codecs: dv.codecs.clone(),
+            };
+            return Ok(DownloadPlan {
+                quality: dv.qn,
+                quality_label: label,
+                kind: DownloadKind::Dash {
+                    video: video_stream,
+                    audio,
+                },
+                hdr: cq.as_ref().map(|q| q.hdr).unwrap_or(false),
+                dolby_vision: cq.as_ref().map(|q| q.dolby_vision).unwrap_or(false),
+                duration,
+                note,
+            });
+        }
+
+        // 单文件直下
+        if single_ok {
+            let qn = single_info.quality;
+            let mut segments: Vec<DownloadStream> = Vec::new();
+            let n = single_info.urls.len();
+            for (i, url) in single_info.urls.iter().enumerate() {
+                let mut urls = vec![url.clone()];
+                if let Some(backups) = single_info.backups.get(i) {
+                    for b in backups {
+                        if !urls.iter().any(|x| x == b) {
+                            urls.push(b.clone());
+                        }
+                    }
+                }
+                segments.push(DownloadStream {
+                    urls,
+                    size: if n == 1 { single_info.size } else { 0 },
+                    bandwidth: 0,
+                    codecs: "mp4".into(),
+                });
+            }
+            if !auto && qn != request_qn {
+                note.push_str("所选清晰度当前不可得，已下载实际可得档位");
+            }
+            if !allow_dash && !dash_videos.is_empty() && !auto {
+                if !note.is_empty() {
+                    note.push_str(" · ");
+                }
+                note.push_str("未检测到 ffmpeg，使用单文件直下（无法合流 DASH 高档位）");
+            }
+            let cq = catalog_of(qn);
+            return Ok(DownloadPlan {
+                quality: qn,
+                quality_label: single_info.quality_label.clone(),
+                kind: DownloadKind::Single { segments },
+                hdr: cq.as_ref().map(|q| q.hdr).unwrap_or(false),
+                dolby_vision: cq.as_ref().map(|q| q.dolby_vision).unwrap_or(false),
+                duration: single_info.duration,
+                note,
+            });
+        }
+
+        Err(BiliError::Parse(
+            if !allow_dash && !dash_videos.is_empty() {
+                "该清晰度仅提供 DASH 音视频流，需要 ffmpeg 合流；请安装 ffmpeg 或选择较低清晰度".into()
+            } else {
+                "当前登录态下没有可下载的视频流，请登录后重试或更换清晰度".into()
+            },
+        ))
     }
 }
 
 /// 依据 playurl 返回的 `accept_quality / accept_description` 取某档清晰度的展示名；缺席时用常见档位兜底。
-fn quality_label_for(data: &Value, quality: u32) -> String {
+pub(crate) fn quality_label_for(data: &Value, quality: u32) -> String {
     let accept_quality = data["accept_quality"].as_array();
     let accept_description = data["accept_description"].as_array();
     if let (Some(qs), Some(ds)) = (accept_quality, accept_description) {
@@ -1028,8 +1461,249 @@ fn quality_label_for(data: &Value, quality: u32) -> String {
         112 => "高清 1080P+".into(),
         116 => "高清 1080P60".into(),
         120 => "超清 4K".into(),
+        125 => "真彩 HDR".into(),
+        126 => "杜比视界".into(),
+        127 => "8K 超高清".into(),
         _ => format!("画质 {quality}"),
     }
+}
+
+/// 清晰度编号的短名（用于菜单与徽标）。
+pub fn qn_short(qn: u32) -> String {
+    match qn {
+        16 => "360P",
+        32 => "480P",
+        64 => "720P",
+        80 => "1080P",
+        112 => "1080P+",
+        116 => "1080P60",
+        120 => "4K",
+        125 => "HDR",
+        126 => "杜比视界",
+        127 => "8K",
+        other => return format!("qn{other}"),
+    }
+    .to_string()
+}
+
+fn qn_is_high_tier(qn: u32) -> bool {
+    matches!(qn, 112 | 116 | 120 | 125 | 126 | 127)
+}
+
+/// 从句柄级清晰度编号 / 名称生成徽标（HDR、杜比视界、4K、60帧、高码率、8K）。
+fn quality_tags(
+    qn: u32,
+    label: &str,
+    format_label: &str,
+    superscript: &str,
+    codecs_lower: &[String],
+    dolby_audio: bool,
+) -> (Vec<String>, bool, bool, bool) {
+    let text = format!("{label} {format_label} {superscript}").to_lowercase();
+    let dolby_vision = qn == 126
+        || codecs_lower.iter().any(|c| c.starts_with("dvh"))
+        || text.contains("杜比视界");
+    let hdr = qn == 125
+        || (!dolby_vision && (text.contains("hdr") || text.contains("真彩")));
+    let eight_k = qn == 127 || text.contains("8k");
+    let mut tags: Vec<String> = Vec::new();
+    if hdr {
+        tags.push("HDR".into());
+    }
+    if dolby_vision {
+        tags.push("杜比视界".into());
+    }
+    if eight_k {
+        tags.push("8K".into());
+    }
+    if qn == 120 || text.contains("4k") {
+        tags.push("4K".into());
+    }
+    if qn == 116 || text.contains("60帧") || text.contains("60fps") || text.contains("1080p60") {
+        tags.push("60帧".into());
+    }
+    if qn == 112 || superscript.contains("高码率") || format_label.contains("高码率") {
+        tags.push("高码率".into());
+    }
+    if dolby_audio && qn >= 112 {
+        tags.push("杜比音效".into());
+    }
+    (tags, hdr, dolby_vision, eight_k)
+}
+
+/// 根据 PC 端 `fnval=4048` 探测数据 + 当前实际播放结果，组装完整清晰度目录。
+///
+/// - 完整目录来自 `support_formats`（退化为 `accept_quality / accept_description`），按 qn 降序；
+/// - `playable` 表示当前登录态下现有播放链路能否直接播放（单文件 MP4 或 DASH 兜底）；
+/// - `downloadable / needs_merge` 根据探测到的 DASH 视频流与单文件直链判断；
+/// - 当前账号拿不到的档位保留在列表里，并标注「需登录 / 需大会员」。
+fn build_quality_catalog(
+    data: &Value,
+    info: &PlayInfo,
+) -> (Vec<QualityOption>, bool, bool, bool, Vec<String>) {
+    use std::collections::HashSet;
+
+    let accept_quality: Vec<u32> = data["accept_quality"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+        .unwrap_or_else(|| info.accept_quality.clone());
+    let accept_description: Vec<String> = data["accept_description"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_else(|| info.accept_description.clone());
+    let accept_label = |qn: u32| -> Option<String> {
+        accept_quality
+            .iter()
+            .position(|q| *q == qn)
+            .and_then(|i| accept_description.get(i))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let mut formats: Vec<(u32, String, String, Vec<String>, String)> = Vec::new();
+    if let Some(arr) = data["support_formats"].as_array() {
+        for f in arr {
+            let qn = f["quality"].as_u64().unwrap_or(0) as u32;
+            if qn == 0 {
+                continue;
+            }
+            let new_desc = f["new_description"].as_str().unwrap_or("").trim().to_string();
+            let disp_desc = f["display_desc"].as_str().unwrap_or("").trim().to_string();
+            let label = accept_label(qn)
+                .or_else(|| (!new_desc.is_empty()).then(|| new_desc.clone()))
+                .or_else(|| (!disp_desc.is_empty()).then(|| disp_desc.clone()))
+                .unwrap_or_else(|| quality_label_for(data, qn));
+            let sup = f["superscript"].as_str().unwrap_or("").trim().to_string();
+            let codecs: Vec<String> = f["codecs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            formats.push((qn, label, new_desc, codecs, sup));
+        }
+    }
+    if formats.is_empty() {
+        for (i, qn) in accept_quality.iter().enumerate() {
+            let desc = accept_description.get(i).cloned().unwrap_or_default();
+            let label = if desc.trim().is_empty() {
+                quality_label_for(data, *qn)
+            } else {
+                desc
+            };
+            formats.push((*qn, label, String::new(), Vec::new(), String::new()));
+        }
+    }
+    // 去重并按清晰度从高到低排序
+    let mut seen: HashSet<u32> = HashSet::new();
+    formats.retain(|(qn, ..)| seen.insert(*qn));
+    if !formats.iter().any(|(qn, ..)| *qn == info.quality) && info.quality > 0 {
+        formats.push((
+            info.quality,
+            quality_label_for(data, info.quality),
+            String::new(),
+            Vec::new(),
+            String::new(),
+        ));
+    }
+    formats.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let dash_ids: HashSet<u32> = data["dash"]["video"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s["id"].as_u64().map(|n| n as u32))
+                .collect()
+        })
+        .unwrap_or_default();
+    let dolby_audio = data["dash"]["dolby"]["audio"]
+        .as_array()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+        || data["dash"]["flac"]["audio"].is_object()
+        || data["dash"]["dolby"]["type"].as_u64().unwrap_or(0) > 0;
+
+    let preview = info.quality_label.contains("试看");
+    // 试看片段只会下发低清晰度（如 480P）：高于实际档位的 accept_quality 不能算可播，也不能直下
+    let actual_playable: HashSet<u32> = info
+        .accept_quality
+        .iter()
+        .copied()
+        .filter(|q| !preview || *q <= info.quality)
+        .chain(std::iter::once(info.quality))
+        .collect();
+    // 只有单文件（非 DASH）的 accept_quality 才代表可直下的 MP4 档位
+    let single_set: HashSet<u32> = if info.format != "dash" && !info.urls.is_empty() {
+        info.accept_quality
+            .iter()
+            .copied()
+            .filter(|q| !preview || *q <= info.quality)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut qualities: Vec<QualityOption> = Vec::with_capacity(formats.len());
+    let mut support_tags: Vec<String> = Vec::new();
+    for (qn, label, format_label, codecs, sup) in formats {
+        let codecs_lower: Vec<String> = codecs.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let (tags, hdr, dolby_vision, eight_k) =
+            quality_tags(qn, &label, &format_label, &sup, &codecs_lower, dolby_audio);
+        for t in &tags {
+            if !support_tags.contains(t) {
+                support_tags.push(t.clone());
+            }
+        }
+        let playable = actual_playable.contains(&qn);
+        let needs_merge = dash_ids.contains(&qn) && !single_set.contains(&qn);
+        let downloadable = single_set.contains(&qn) || dash_ids.contains(&qn);
+        let note = if !downloadable {
+            if preview && qn > info.quality {
+                "需大会员".into()
+            } else if !info.logged_in {
+                if qn_is_high_tier(qn) {
+                    "需登录 · 大会员".into()
+                } else {
+                    "需登录".into()
+                }
+            } else if qn_is_high_tier(qn) {
+                "需大会员".into()
+            } else {
+                "当前账号不可用".into()
+            }
+        } else if needs_merge {
+            "需合流".into()
+        } else {
+            String::new()
+        };
+        let description = accept_label(qn).unwrap_or_else(|| label.clone());
+        qualities.push(QualityOption {
+            qn,
+            label,
+            short: qn_short(qn),
+            description,
+            format_label,
+            superscript: sup,
+            codecs,
+            hdr,
+            dolby_vision,
+            eight_k,
+            playable,
+            downloadable,
+            needs_merge,
+            note,
+            tags,
+        });
+    }
+    if dolby_audio && !support_tags.iter().any(|t| t == "杜比音效") {
+        support_tags.push("杜比音效".into());
+    }
+    let hdr = qualities.iter().any(|q| q.hdr);
+    let dolby_vision = qualities.iter().any(|q| q.dolby_vision);
+    (qualities, hdr, dolby_vision, dolby_audio, support_tags)
 }
 
 /// `durl` 为空时的最后兜底：从 DASH 流里挑一条 H.264（AVC，浏览器兼容性最好）视频流。
@@ -1546,5 +2220,115 @@ mod tests {
             thumb_url("https://i0.hdslb.com/bfs/archive/a.jpg@100w_100h_1c.png", 320, 180),
             "https://i0.hdslb.com/bfs/archive/a.jpg@320w_180h_1c.jpg"
         );
+    }
+
+    #[test]
+    fn quality_catalog_lists_full_tiers_and_hdr_flags() {
+        let data = json!({
+            "accept_quality": [126, 120, 116, 80, 64, 32, 16],
+            "accept_description": [
+                "杜比视界", "超清 4K", "高清 1080P60", "高清 1080P",
+                "高清 720P", "清晰 480P", "流畅 360P"
+            ],
+            "support_formats": [
+                { "quality": 127, "new_description": "8K 超高清", "superscript": "", "codecs": ["av01.0.16.08"] },
+                { "quality": 126, "new_description": "杜比视界", "superscript": "杜比", "codecs": ["dvh1.05.06"] },
+                { "quality": 125, "new_description": "HDR 真彩", "superscript": "HDR", "codecs": ["hvc1.2.4"] },
+                { "quality": 120, "new_description": "4K 超高清", "superscript": "4K", "codecs": ["avc1.640033"] },
+                { "quality": 116, "new_description": "1080P 60帧", "superscript": "60帧", "codecs": ["avc1.64002a"] },
+                { "quality": 112, "new_description": "1080P 高码率", "superscript": "高码率", "codecs": ["avc1.640032"] },
+                { "quality": 80, "new_description": "1080P 高清", "superscript": "", "codecs": ["avc1.640032"] },
+                { "quality": 64, "new_description": "720P 准高清", "superscript": "", "codecs": ["avc1.640028"] },
+                { "quality": 32, "new_description": "480P 标清", "superscript": "", "codecs": ["avc1.64001f"] },
+                { "quality": 16, "new_description": "360P 流畅", "superscript": "", "codecs": ["avc1.64001e"] }
+            ],
+            "dash": {
+                "video": [
+                    { "id": 32, "codecid": 7 },
+                    { "id": 16, "codecid": 7 }
+                ],
+                "dolby": { "type": 1, "audio": [{ "id": 30250 }] },
+                "flac": { "audio": null }
+            }
+        });
+        // 当前实际播放走 html5 单文件：只拿到 720P / 360P
+        let info = PlayInfo {
+            bvid: "BV1".into(),
+            cid: 1,
+            quality: 64,
+            quality_label: "高清 720P".into(),
+            format: "mp4".into(),
+            urls: vec!["https://cdn.example/720.mp4".into()],
+            accept_quality: vec![64, 16],
+            accept_description: vec!["高清 720P".into(), "流畅 360P".into()],
+            logged_in: false,
+            ..Default::default()
+        };
+        let (qualities, hdr, dolby_vision, dolby_audio, support_tags) =
+            build_quality_catalog(&data, &info);
+        // 完整目录：10 档全部列出，按 qn 降序，不因当前匿名只拿到 720P 而裁剪
+        let qns: Vec<u32> = qualities.iter().map(|q| q.qn).collect();
+        assert_eq!(qns, vec![127, 126, 125, 120, 116, 112, 80, 64, 32, 16]);
+        assert!(hdr && dolby_vision && dolby_audio);
+        for tag in ["HDR", "杜比视界", "8K", "4K", "60帧", "高码率", "杜比音效"] {
+            assert!(support_tags.iter().any(|t| t == tag), "missing tag {tag}");
+        }
+        let q126 = qualities.iter().find(|q| q.qn == 126).unwrap();
+        assert!(q126.dolby_vision && !q126.hdr);
+        assert_eq!(q126.label, "杜比视界");
+        assert_eq!(q126.short, "杜比视界");
+        assert!(q126.tags.contains(&"杜比视界".to_string()));
+        // HDR 真彩档位标 hdr，并带 HDR / 杜比音效徽标
+        let q125 = qualities.iter().find(|q| q.qn == 125).unwrap();
+        assert!(q125.hdr && !q125.dolby_vision);
+        assert_eq!(q125.label, "HDR 真彩");
+        assert!(q125.tags.contains(&"HDR".to_string()));
+        let q120 = qualities.iter().find(|q| q.qn == 120).unwrap();
+        assert_eq!(q120.label, "超清 4K");
+        assert!(q120.tags.contains(&"4K".to_string()));
+        let q116 = qualities.iter().find(|q| q.qn == 116).unwrap();
+        assert!(q116.tags.contains(&"60帧".to_string()));
+        let q112 = qualities.iter().find(|q| q.qn == 112).unwrap();
+        assert!(q112.tags.contains(&"高码率".to_string()));
+        // 720P 当前可播且可单文件直下；480P 只能走 DASH 需合流；1080P 匿名不可得
+        let q64 = qualities.iter().find(|q| q.qn == 64).unwrap();
+        assert!(q64.playable && q64.downloadable && !q64.needs_merge);
+        assert_eq!(q64.note, "");
+        let q32 = qualities.iter().find(|q| q.qn == 32).unwrap();
+        assert!(q32.downloadable && q32.needs_merge && !q32.playable);
+        assert_eq!(q32.note, "需合流");
+        let q80 = qualities.iter().find(|q| q.qn == 80).unwrap();
+        assert!(!q80.playable && !q80.downloadable);
+        assert_eq!(q80.note, "需登录");
+        let q120n = qualities.iter().find(|q| q.qn == 120).unwrap();
+        assert!(!q120n.downloadable);
+        assert_eq!(q120n.note, "需登录 · 大会员");
+
+        // 已登录 + 探测到 1080P DASH 流：1080P 变为可下载且需合流
+        let mut logged = info.clone();
+        logged.logged_in = true;
+        let data2 = json!({
+            "accept_quality": [126, 120, 80, 64, 32, 16],
+            "accept_description": ["杜比视界", "超清 4K", "高清 1080P", "高清 720P", "清晰 480P", "流畅 360P"],
+            "support_formats": [
+                { "quality": 126, "new_description": "杜比视界", "codecs": ["dvh1.08.06"] },
+                { "quality": 120, "new_description": "4K 超高清", "codecs": ["hev1.1.6.L153.90"] },
+                { "quality": 80, "new_description": "1080P 高清", "codecs": ["avc1.640032"] },
+                { "quality": 64, "new_description": "720P 准高清", "codecs": ["avc1.640028"] }
+            ],
+            "dash": { "video": [{ "id": 80, "codecid": 7 }, { "id": 32, "codecid": 7 }] }
+        });
+        let (q2, ..) = build_quality_catalog(&data2, &logged);
+        let q80b = q2.iter().find(|q| q.qn == 80).unwrap();
+        assert!(q80b.downloadable && q80b.needs_merge && !q80b.playable);
+        assert_eq!(q80b.note, "需合流");
+        let q120b = q2.iter().find(|q| q.qn == 120).unwrap();
+        assert_eq!(q120b.note, "需大会员");
+
+        // 探测失败（data=null）：退化为实际 accept 列表，全部标记可播可下
+        let (fallback, hdr, dv, ..) = build_quality_catalog(&Value::Null, &info);
+        assert_eq!(fallback.iter().map(|q| q.qn).collect::<Vec<_>>(), vec![64, 16]);
+        assert!(fallback.iter().all(|q| q.playable && q.downloadable));
+        assert!(!hdr && !dv);
     }
 }
