@@ -273,12 +273,56 @@ impl Backend {
         };
         let mut info = self.bili.playurl(bvid, cid).await?;
         let base = self.base_url();
-        info.urls = info
-            .urls
-            .iter()
-            .map(|u| format!("{base}/api/media?u={}", urlencoding::encode(u)))
-            .collect();
+        let bv_enc = urlencoding::encode(bvid).into_owned();
+        let mut wrapped = Vec::with_capacity(info.urls.len());
+        for (i, raw) in info.urls.iter().enumerate() {
+            // 带上 bvid/cid/分段序号：直链过期（403/404）时 /api/media 可据此重新解析一次
+            let mut url = format!(
+                "{base}/api/media?u={}&bv={bv_enc}&seg={i}",
+                urlencoding::encode(raw)
+            );
+            if cid != 0 {
+                url.push_str(&format!("&cid={cid}"));
+            }
+            if let Some(bs) = info.backups.get(i) {
+                let encoded: Vec<String> = bs
+                    .iter()
+                    .map(|b| urlencoding::encode(b).into_owned())
+                    .collect();
+                if !encoded.is_empty() {
+                    url.push_str("&b=");
+                    url.push_str(&encoded.join("|"));
+                }
+            }
+            wrapped.push(url);
+        }
+        info.urls = wrapped;
+        info.backups.clear();
         Ok(info)
+    }
+
+    /// 重新解析指定分段的直链（首选 + 备用 CDN），供 `/api/media` 在上游返回 403/404 时重试。
+    pub async fn refresh_media_sources(
+        &self,
+        bvid: &str,
+        cid: u64,
+        seg: usize,
+    ) -> Result<Vec<String>, BiliError> {
+        let cid = if cid != 0 {
+            cid
+        } else {
+            self.bili.view(bvid).await?.cid
+        };
+        let info = self.bili.playurl(bvid, cid).await?;
+        let idx = if seg < info.urls.len() { seg } else { 0 };
+        let mut out = Vec::new();
+        if let Some(u) = info.urls.get(idx) {
+            out.push(u.clone());
+        }
+        if let Some(bs) = info.backups.get(idx) {
+            out.extend(bs.iter().cloned());
+        }
+        Ok(out)
     }
 
     pub async fn account(&self) -> AccountInfo {

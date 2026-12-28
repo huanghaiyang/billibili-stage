@@ -42,7 +42,7 @@
   "settings": PublicSettings,
   "account": { "logged_in": false, "uname": "", "mid": 0, "face": "", "level": 0 },
   "data_dir": "D:\\sgames\\bili-stage\\.runtime\\data",
-  "version": "1.1.0"
+  "version": "1.1.1"
 }
 ```
 
@@ -57,7 +57,7 @@
 | GET | `/api/feed` | `category`（默认 `popular`）、`refresh`（`true/false`，默认 false） | `FeedResponse` |
 | GET | `/api/search` | `q`（必填）、`page`（默认 1） | `SearchResponse` |
 | GET | `/api/video` | `bvid` | `VideoDetail` |
-| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid） | `PlayInfo` |
+| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid） | `PlayInfo`（UGC 稿件失败或为空时自动识别 PGC `ep_id` 并改走番剧接口，见 2.4） |
 | GET | `/api/related` | `bvid` | `{ items: [VideoCard] }` |
 | GET | `/api/comments` | `aid` 或 `bvid`（二选一） | `CommentsResponse` |
 | GET | `/api/state` | — | `StateSnapshot` |
@@ -68,7 +68,7 @@
 | DELETE | `/api/history` | — | `StateSnapshot` |
 | DELETE | `/api/history/item` | `bvid` | `StateSnapshot` |
 | GET | `/api/img` | `u`（白名单图片 URL）、`w`（默认 640）、`h`（默认 360） | `image/jpeg` |
-| GET | `/api/media` | `u`（白名单视频 URL）、请求头 `Range` 可选 | MP4 流（200 / 206） |
+| GET | `/api/media` | `u`（白名单视频 URL）、`b`（可选，备用 CDN 直链，`\|` 分隔且各自 URL 编码）、`bv` / `cid` / `seg`（可选，直链过期时用于重新解析）、请求头 `Range` 可选 | MP4 流（200 / 206） |
 | GET | `/ws` | — | WebSocket 升级（见第 3 节） |
 | GET | 其他任意路径 | — | 前端静态资源（找不到回退 `index.html`） |
 
@@ -180,7 +180,15 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 ### 2.4 `GET /api/play` → `PlayInfo`
 
-`urls` 已重写为本地代理地址（`http://127.0.0.1:{port}/api/media?u=...`），可直接交给 `<video>` 播放；`segments` 为每段时长（秒）。
+`urls` 已重写为本地代理地址（`http://127.0.0.1:{port}/api/media?u=...&bv=...&seg=0&cid=...&b=...`），可直接交给 `<video>` 播放；`segments` 为每段时长（秒）。`b` 为同一分段的备用 CDN 直链（`|` 分隔、各自 URL 编码），仅供媒体代理内部容错使用。
+
+解析顺序：
+
+1. UGC 稿件：`/x/player/playurl?fnval=16` → 失败或 `durl` 为空时去掉 `fnval` 再试（360P 单文件）→ 仍只有 DASH 时退回单条 AVC 视频流（标签追加 ` · 无声`）。
+2. PGC 内容（番剧 / 国创 / 电影 / 电视剧 / 纪录片等）：`/api/play` 收到 UGC 接口的 `-404` 或空结果后，读取 `/x/web-interface/view` 的 `data.redirect_url` 提取 `ep_id`（如 `.../bangumi/play/ep342811`），改走 `/pgc/player/web/playurl`（`fnval=16` → 不带 `fnval` 的 360P 单文件 → DASH 兜底）。
+3. 匿名访问 PGC 时若上游返回 `is_preview=1`，`duration` 取试看片段的实际时长，`quality_label` 追加 ` · 试看`；大会员专享无权限（`-10403`）返回明确的 502 错误信息。
+
+`backups` 字段仅在后端内部流转（`#[serde(skip_serializing)]`），不会下发给前端。
 
 ```json
 {
@@ -232,7 +240,8 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 ### 2.8 `GET /api/media`
 
-- 白名单域名校验；把浏览器请求的 `Range` 原样发给上游，透传 `206 Partial Content` 与 `Content-Range / Content-Length / Accept-Ranges / Content-Type / ETag / Last-Modified`，流式转发不落盘。
+- 白名单域名校验（`u`、`b` 中每个地址都要通过，非白名单地址被忽略；全部非法时返回 `400 { "error": "不支持的媒体地址" }`）；把浏览器请求的 `Range` 原样发给上游，透传 `206 Partial Content` 与 `Content-Range / Content-Length / Accept-Ranges / Content-Type / ETag / Last-Modified`，流式转发不落盘。
+- 容错链：先试 `u`，失败再依次试 `b` 中的备用 CDN；全部失败且带 `bv` + `seg` 时调用后端重新解析播放地址（`bvid` + `cid` + 分段序号）再试一次；仍失败返回首个错误。后台上游请求使用独立的媒体客户端（连接超时 10s、空闲读取超时 30s、无总超时）并携带 `Accept-Encoding: identity`。
 - 上游未返回 `206` 时按 `200` 返回。`Cache-Control: no-store`。
 
 ---

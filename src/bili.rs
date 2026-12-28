@@ -56,6 +56,8 @@ struct SessionSnapshot {
 
 pub struct BiliClient {
     http: reqwest::Client,
+    /// 视频流代理专用：不设总超时（长视频分片流式转发超过 25 秒也不会被掐断），只限制连接与空闲读取。
+    media_http: reqwest::Client,
     session: RwLock<Session>,
     sessdata: RwLock<String>,
 }
@@ -68,8 +70,15 @@ impl BiliClient {
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::limited(6))
             .build()?;
+        let media_http = reqwest::Client::builder()
+            .user_agent(UA)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::limited(6))
+            .build()?;
         Ok(Self {
             http,
+            media_http,
             session: RwLock::new(Session::default()),
             sessdata: RwLock::new(String::new()),
         })
@@ -422,92 +431,173 @@ impl BiliClient {
         Ok(RelatedResponse { items })
     }
 
-    /// 播放地址：优先要 `platform=html5` 的单文件 MP4（WebView/浏览器可直接播放，未登录 720P）。
+    /// 播放地址：先请求 `platform=html5` 的单文件 MP4（未登录 720P）。
+    ///
+    /// - 番剧 / 国创 / 电影 / 电视剧 / 纪录片等 PGC 稿件用 bvid 请求 `/x/player/playurl` 会返回 `-404 啥都木有`，
+    ///   此时经 `view.redirect_url` 解析 `ep_id`，改走 `/pgc/player/web/playurl`（无 `fnval` 时返回带音轨的 MP4）。
+    /// - 普通稿件若只下发 DASH/FLV（`durl` 为空），同样先退回不带 `fnval` 的 html5 单文件 MP4，最后才用 DASH 兜底。
+    /// - 每段同时收集 `backup_url` 备用 CDN 地址，交给 `/api/media` 在首选 CDN 失败时重试。
     pub async fn playurl(&self, bvid: &str, cid: u64) -> Result<PlayInfo, BiliError> {
         let _ = self.ensure_session().await;
         let cookie = self.cookie_header().await;
+        let logged_in = !self.sessdata.read().await.is_empty();
+
+        let archive = self.archive_playurl(bvid, cid, &cookie, logged_in).await;
+        if let Ok(info) = &archive {
+            if !info.urls.is_empty() {
+                return Ok(info.clone());
+            }
+        }
+
+        // PGC 回退：view 接口的 redirect_url 指向 /bangumi/play/ep<id>
+        let pgc_err = match self.ep_id_of(bvid, &cookie).await {
+            Some(ep_id) => match self.pgc_playurl(bvid, ep_id, cid, &cookie, logged_in).await {
+                Ok(info) if !info.urls.is_empty() => return Ok(info),
+                Ok(_) => None,
+                Err(e) => Some(e),
+            },
+            None => None,
+        };
+
+        match archive {
+            Ok(info) => Ok(info),
+            Err(e) => {
+                if matches!(&e, BiliError::Api { code: -404, .. }) {
+                    if let Some(pe) = pgc_err {
+                        return Err(pe);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// 普通稿件播放地址（`/x/player/playurl`）。
+    async fn archive_playurl(
+        &self,
+        bvid: &str,
+        cid: u64,
+        cookie: &str,
+        logged_in: bool,
+    ) -> Result<PlayInfo, BiliError> {
         let url = format!(
             "{API_BASE}/x/player/playurl?bvid={}&cid={cid}&qn=80&fnval=16&fnver=0&fourk=1&otype=json&platform=html5&high_quality=1",
             urlencoding::encode(bvid)
         );
         let v = self
-            .get_json_with_cookie(&url, &cookie, "https://www.bilibili.com/")
+            .get_json_with_cookie(&url, cookie, "https://www.bilibili.com/")
             .await?;
         let code = v["code"].as_i64().unwrap_or(-1);
         if code != 0 {
             return Err(BiliError::Api {
                 code,
-                message: v["message"].as_str().unwrap_or("获取播放地址失败").to_string(),
+                message: friendly_api_message(code, v["message"].as_str().unwrap_or("获取播放地址失败")),
             });
         }
         let data = &v["data"];
-        let quality = data["quality"].as_u64().unwrap_or(64) as u32;
-        let accept_quality: Vec<u32> = data["accept_quality"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
-            .unwrap_or_default();
-        let accept_description: Vec<String> = data["accept_description"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut urls = Vec::new();
-        let mut segments = Vec::new();
-        let mut size = 0u64;
-        if let Some(durl) = data["durl"].as_array() {
-            for seg in durl.iter().take(3) {
-                if let Some(u) = seg["url"].as_str() {
-                    urls.push(u.to_string());
-                    segments.push(seg["length"].as_f64().unwrap_or(0.0) / 1000.0);
-                    size += seg["size"].as_u64().unwrap_or(0);
-                }
-            }
+        let info = build_playinfo(bvid, cid, data, logged_in);
+        if !info.urls.is_empty() {
+            return Ok(info);
         }
-        if urls.is_empty() {
-            // 兜底：部分稿件只下发 DASH，取最低码率的视频流（无音轨）。
-            if let Some(dash) = data.get("dash") {
-                let videos = dash["video"].as_array();
-                if let Some(best) = videos.and_then(|v| {
-                    v.iter()
-                        .filter_map(|s| s["baseUrl"].as_str().or_else(|| s["base_url"].as_str()))
-                        .next()
-                }) {
-                    urls.push(best.to_string());
-                    segments.push(data["timelength"].as_f64().unwrap_or(0.0) / 1000.0);
-                }
-            }
+        // durl 为空（只下发 DASH / FLV）：退回不带 fnval 的 html5 单文件 MP4（带音轨）
+        if let Some(fallback) = self.archive_mp4_fallback(bvid, cid, cookie, logged_in).await {
+            return Ok(fallback);
         }
-        let duration = (data["timelength"].as_f64().unwrap_or(0.0) / 1000.0).round() as u32;
-        let logged_in = !self.sessdata.read().await.is_empty();
-        let quality_label = accept_description
-            .iter()
-            .zip(accept_quality.iter())
-            .find(|(_, q)| **q == quality)
-            .map(|(d, _)| d.clone())
-            .unwrap_or_else(|| match quality {
-                16 => "流畅 360P".into(),
-                32 => "清晰 480P".into(),
-                64 => "高清 720P".into(),
-                80 => "高清 1080P".into(),
-                _ => format!("画质 {quality}"),
+        // 最后兜底：取 fnval=16 结果里的 DASH 视频流（可能无声）
+        let mut dash = info;
+        apply_dash_fallback(&mut dash, data, logged_in);
+        Ok(dash)
+    }
+
+    async fn archive_mp4_fallback(
+        &self,
+        bvid: &str,
+        cid: u64,
+        cookie: &str,
+        logged_in: bool,
+    ) -> Option<PlayInfo> {
+        let url = format!(
+            "{API_BASE}/x/player/playurl?bvid={}&cid={cid}&qn=80&platform=html5&high_quality=1",
+            urlencoding::encode(bvid)
+        );
+        let v = self
+            .get_json_with_cookie(&url, cookie, "https://www.bilibili.com/")
+            .await
+            .ok()?;
+        if v["code"].as_i64() != Some(0) {
+            return None;
+        }
+        let info = build_playinfo(bvid, cid, &v["data"], logged_in);
+        (!info.urls.is_empty()).then_some(info)
+    }
+
+    /// 读取 `view.redirect_url` 并解析 PGC 剧集 id（仅当稿件确实指向 `/bangumi/play/ep...` 时返回）。
+    async fn ep_id_of(&self, bvid: &str, cookie: &str) -> Option<u64> {
+        let url = format!(
+            "{API_BASE}/x/web-interface/view?bvid={}",
+            urlencoding::encode(bvid)
+        );
+        let v = self
+            .get_json_with_cookie(&url, cookie, "https://www.bilibili.com/")
+            .await
+            .ok()?;
+        if v["code"].as_i64() != Some(0) {
+            return None;
+        }
+        parse_ep_id(v["data"]["redirect_url"].as_str().unwrap_or(""))
+    }
+
+    /// PGC 稿件播放地址（`/pgc/player/web/playurl`）：先试 480P MP4，再退回不带 fnval 的 360P MP4，最后 DASH 兜底。
+    async fn pgc_playurl(
+        &self,
+        bvid: &str,
+        ep_id: u64,
+        cid: u64,
+        cookie: &str,
+        logged_in: bool,
+    ) -> Result<PlayInfo, BiliError> {
+        let base = format!("{API_BASE}/pgc/player/web/playurl?ep_id={ep_id}");
+        let cid_part = if cid != 0 {
+            format!("&cid={cid}")
+        } else {
+            String::new()
+        };
+
+        let url = format!("{base}{cid_part}&qn=80&fnval=16&fnver=0&fourk=1&platform=html5&high_quality=1");
+        let v = self
+            .get_json_with_cookie(&url, cookie, "https://www.bilibili.com/")
+            .await?;
+        let code = v["code"].as_i64().unwrap_or(-1);
+        if code != 0 {
+            return Err(BiliError::Api {
+                code,
+                message: friendly_api_message(code, v["message"].as_str().unwrap_or("获取播放地址失败")),
             });
-        Ok(PlayInfo {
-            bvid: bvid.to_string(),
-            cid,
-            quality,
-            quality_label,
-            format: data["format"].as_str().unwrap_or("mp4").to_string(),
-            duration,
-            urls,
-            segments,
-            size,
-            accept_quality,
-            accept_description,
-            logged_in,
-        })
+        }
+        let result = &v["result"];
+        let info = build_playinfo(bvid, cid, result, logged_in);
+        if !info.urls.is_empty() {
+            return Ok(info);
+        }
+
+        // 部分剧集在 fnval=16 下只给 DASH/flv480；不带 fnval 的 html5 请求会返回带音轨的单文件 MP4（360P）
+        let url2 = format!("{base}{cid_part}&qn=80&platform=html5&high_quality=1");
+        if let Ok(v2) = self
+            .get_json_with_cookie(&url2, cookie, "https://www.bilibili.com/")
+            .await
+        {
+            if v2["code"].as_i64() == Some(0) {
+                let r2 = &v2["result"];
+                let info2 = build_playinfo(bvid, cid, r2, logged_in);
+                if !info2.urls.is_empty() {
+                    return Ok(info2);
+                }
+            }
+        }
+
+        let mut dash = info;
+        apply_dash_fallback(&mut dash, result, logged_in);
+        Ok(dash)
     }
 
     /// 热门评论。
@@ -578,10 +668,12 @@ impl BiliClient {
         range: Option<&str>,
     ) -> Result<reqwest::Response, BiliError> {
         let mut req = self
-            .http
+            .media_http
             .get(url)
             .header(reqwest::header::REFERER, referer)
-            .header(reqwest::header::ACCEPT, "*/*");
+            .header(reqwest::header::ACCEPT, "*/*")
+            // 视频分片按原始字节透传，不允许中间层 gzip/br 压缩（会破坏 Content-Length 与 Range 语义）
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         if let Some(r) = range {
             req = req.header(reqwest::header::RANGE, r);
         }
@@ -806,6 +898,192 @@ fn json_u64(v: &Value, key: &str) -> u64 {
         Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
         _ => 0,
     }
+}
+
+/// 从 PGC 重定向地址中提取剧集 id：`https://www.bilibili.com/bangumi/play/ep9416688?theme=movie` → `Some(9416688)`。
+pub fn parse_ep_id(redirect_url: &str) -> Option<u64> {
+    let marker = "/play/ep";
+    let idx = redirect_url.find(marker)? + marker.len();
+    let digits: String = redirect_url[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// 把 B 站常见错误码转换成更明确的中文提示（其余保留上游原文）。
+fn friendly_api_message(code: i64, raw: &str) -> String {
+    match code {
+        -404 => "视频不存在、已下架，或为无法匿名播放的受限内容".into(),
+        -10403 => "该内容为大会员专享，当前登录态无权播放".into(),
+        -412 => "请求被风控拦截（412），请稍后再试或在设置中填入 SESSDATA".into(),
+        _ => raw.to_string(),
+    }
+}
+
+fn is_preview_flag(data: &Value) -> bool {
+    data["is_preview"].as_bool().unwrap_or(false) || data["is_preview"].as_i64() == Some(1)
+}
+
+/// 从 playurl 的 `data` / `result` 组装 `PlayInfo`：解析 `durl` 单文件分段（最多 3 段），同时收集 `backup_url` 备用源。
+/// `is_preview=1`（大会员专享内容的匿名试看片段）时把时长改为试看片段实际长度，并在清晰度后标注「试看」。
+fn build_playinfo(bvid: &str, cid: u64, data: &Value, logged_in: bool) -> PlayInfo {
+    let quality = data["quality"].as_u64().unwrap_or(64) as u32;
+    let accept_quality: Vec<u32> = data["accept_quality"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+        .unwrap_or_default();
+    let accept_description: Vec<String> = data["accept_description"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut urls = Vec::new();
+    let mut backups: Vec<Vec<String>> = Vec::new();
+    let mut segments = Vec::new();
+    let mut size = 0u64;
+    if let Some(durl) = data["durl"].as_array() {
+        for seg in durl.iter().take(3) {
+            if let Some(u) = seg["url"].as_str().filter(|s| !s.is_empty()) {
+                urls.push(u.to_string());
+                segments.push(seg["length"].as_f64().unwrap_or(0.0) / 1000.0);
+                size += seg["size"].as_u64().unwrap_or(0);
+                let list: Vec<String> = seg["backup_url"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                            .take(4)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                backups.push(list);
+            }
+        }
+    }
+
+    let preview = is_preview_flag(data);
+    let mut duration = (data["timelength"].as_f64().unwrap_or(0.0) / 1000.0).round() as u32;
+    if preview {
+        // 试看只下发前一小段（如 360 秒），总时长按实际可播放的片段长度计算
+        let seg_sum: f64 = segments.iter().sum();
+        if seg_sum > 0.5 {
+            duration = seg_sum.round() as u32;
+        }
+    }
+
+    let mut quality_label = accept_description
+        .iter()
+        .zip(accept_quality.iter())
+        .find(|(_, q)| **q == quality)
+        .map(|(d, _)| d.clone())
+        .unwrap_or_else(|| match quality {
+            16 => "流畅 360P".into(),
+            32 => "清晰 480P".into(),
+            64 => "高清 720P".into(),
+            80 => "高清 1080P".into(),
+            _ => format!("画质 {quality}"),
+        });
+    if preview {
+        quality_label.push_str(" · 试看");
+    }
+
+    PlayInfo {
+        bvid: bvid.to_string(),
+        cid,
+        quality,
+        quality_label,
+        format: data["format"].as_str().unwrap_or("mp4").to_string(),
+        duration,
+        urls,
+        segments,
+        size,
+        backups,
+        accept_quality,
+        accept_description,
+        logged_in,
+    }
+}
+
+/// `durl` 为空时的最后兜底：从 DASH 流里挑一条 H.264（AVC，浏览器兼容性最好）视频流，优先不高于 720P 的最高画质。
+/// 该回退流不含音轨，会在清晰度标签后标注「无声」。
+fn apply_dash_fallback(info: &mut PlayInfo, data: &Value, logged_in: bool) -> bool {
+    let Some(dash) = data.get("dash") else {
+        return false;
+    };
+    let Some(videos) = dash["video"].as_array() else {
+        return false;
+    };
+    let url_of = |s: &Value| {
+        s["baseUrl"]
+            .as_str()
+            .or_else(|| s["base_url"].as_str())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    };
+    let backups_of = |s: &Value| -> Vec<String> {
+        s["backupUrl"]
+            .as_array()
+            .or_else(|| s["backup_url"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().filter(|u| !u.is_empty()).map(str::to_string))
+                    .take(3)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // 先只考虑 AVC；若一条都没有（例如纯 HEVC 稿件），再退回任意编码
+    let mut candidates: Vec<(u32, String, Vec<String>)> = Vec::new();
+    for allow_any in [false, true] {
+        for s in videos {
+            let Some(u) = url_of(s) else { continue };
+            let codec = s["codecid"].as_u64().unwrap_or(0) as u32;
+            if !allow_any && codec != 7 {
+                continue;
+            }
+            candidates.push((s["id"].as_u64().unwrap_or(0) as u32, u, backups_of(s)));
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    candidates.sort_by_key(|(id, _, _)| {
+        if *id <= 64 {
+            (0u8, 64 - *id)
+        } else {
+            (1u8, *id - 64)
+        }
+    });
+    let (_, url, backups) = candidates.remove(0);
+    let dash_dur = dash["duration"].as_f64().unwrap_or(0.0);
+    let duration = if dash_dur > 0.5 {
+        dash_dur
+    } else {
+        (data["timelength"].as_f64().unwrap_or(0.0) / 1000.0).max(0.0)
+    };
+    info.urls = vec![url];
+    info.backups = vec![backups];
+    info.segments = vec![duration];
+    info.duration = duration.round() as u32;
+    info.format = "dash".into();
+    info.logged_in = logged_in;
+    if !info.quality_label.contains("无声") {
+        info.quality_label.push_str(" · 无声");
+    }
+    true
 }
 
 /// 解析 "12.3万" / "1.2亿" / "1387165" 之类的计数字符串。
@@ -1129,6 +1407,97 @@ mod tests {
         assert!(tname_matches("国产电影", "华语电影"));
         assert!(tname_matches("野生技能协会", "野生技术协会"));
         assert!(!tname_matches("欧美电影", "华语电影"));
+    }
+
+    #[test]
+    fn parses_pgc_ep_id_from_redirect() {
+        assert_eq!(
+            parse_ep_id("https://www.bilibili.com/bangumi/play/ep9416688"),
+            Some(9416688)
+        );
+        assert_eq!(
+            parse_ep_id("https://www.bilibili.com/bangumi/play/ep343116?theme=movie"),
+            Some(343116)
+        );
+        assert_eq!(parse_ep_id("https://www.bilibili.com/bangumi/play/ss12345"), None);
+        assert_eq!(parse_ep_id("https://www.bilibili.com/bangumi/play/ep"), None);
+        assert_eq!(parse_ep_id(""), None);
+    }
+
+    #[test]
+    fn builds_playinfo_with_backups_and_preview() {
+        let data = json!({
+            "quality": 32,
+            "format": "mp4",
+            "timelength": 7221119,
+            "is_preview": 1,
+            "accept_quality": [32, 16],
+            "accept_description": ["清晰 480P", "流畅 360P"],
+            "durl": [{
+                "url": "https://upos-sz-mirror01.bilivideo.com/a.mp4",
+                "backup_url": [
+                    "https://upos-sz-mirror02.bilivideo.com/a.mp4",
+                    "https://upos-sz-mirror03.bilivideo.com/a.mp4"
+                ],
+                "length": 360193,
+                "size": 20744969
+            }]
+        });
+        let info = build_playinfo("BV1xk4y117vY", 575714386, &data, false);
+        assert_eq!(info.urls.len(), 1);
+        assert_eq!(info.backups[0].len(), 2);
+        assert_eq!(info.segments, vec![360.193]);
+        // 大会员试看片段：总时长按实际片段长度，清晰度标签带「试看」
+        assert_eq!(info.duration, 360);
+        assert_eq!(info.quality_label, "清晰 480P · 试看");
+        assert!(!info.logged_in);
+
+        // 完整剧集（无 backup_url、is_preview=0）：保留完整时长
+        let full = json!({
+            "quality": 16, "format": "mp4", "timelength": 2703764, "is_preview": 0,
+            "durl": [{ "url": "https://upos-sz-mirrorbd.bilivideo.com/b.mp4", "length": 2703764, "size": 134801734 }]
+        });
+        let info = build_playinfo("BV1fBCCz7Ez1", 44409618552, &full, true);
+        assert!(info.backups[0].is_empty());
+        assert_eq!(info.duration, 2704);
+        assert_eq!(info.quality_label, "流畅 360P");
+        assert!(info.logged_in);
+    }
+
+    #[test]
+    fn dash_fallback_prefers_avc_up_to_720p() {
+        let data = json!({
+            "timelength": 21012,
+            "dash": {
+                "duration": 21,
+                "video": [
+                    { "id": 80, "codecid": 12, "baseUrl": "https://cdn.example/hevc80.m4s" },
+                    { "id": 112, "codecid": 7, "baseUrl": "https://cdn.example/avc112.m4s" },
+                    {
+                        "id": 64, "codecid": 7, "baseUrl": "https://cdn.example/avc64.m4s",
+                        "backupUrl": ["https://cdn.example/avc64-b.m4s"]
+                    },
+                    { "id": 32, "codecid": 7, "baseUrl": "https://cdn.example/avc32.m4s" }
+                ]
+            }
+        });
+        let mut info = PlayInfo {
+            bvid: "BV1".into(),
+            cid: 1,
+            quality_label: "清晰 480P".into(),
+            ..Default::default()
+        };
+        assert!(apply_dash_fallback(&mut info, &data, false));
+        assert_eq!(info.urls, vec!["https://cdn.example/avc64.m4s"]);
+        assert_eq!(info.backups, vec![vec!["https://cdn.example/avc64-b.m4s"]]);
+        assert_eq!(info.segments, vec![21.0]);
+        assert_eq!(info.duration, 21);
+        assert_eq!(info.format, "dash");
+        assert_eq!(info.quality_label, "清晰 480P · 无声");
+        // 没有 dash 字段时不改动
+        let mut untouched = PlayInfo::default();
+        assert!(!apply_dash_fallback(&mut untouched, &json!({ "durl": [] }), false));
+        assert!(untouched.urls.is_empty());
     }
 
     #[test]

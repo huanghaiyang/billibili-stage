@@ -23,7 +23,7 @@
 | CPUI 原生壳 | `src/app.rs`、`src/ui.rs` | `app.rs` 为状态机（路由、全部分区与当前展开的主分区组 `zone_expanded`、队列、收藏、历史、搜索、设置、舞台消息处理）；`ui.rs` 为立即模式界面与 Canvas 手绘（Logo、封面占位、星空电视） |
 | 舞台管理（父进程侧） | `src/stage.rs` | 找到主窗口句柄后以 `--stage-host --owner <hwnd> --port <port> --data-dir <dir>` 拉起子进程；维护显隐、布局文件 `layout.txt`、退出重试（最多 4 次） |
 | 舞台宿主（子进程） | `src/stage_host.rs` | 创建无边框、拥有者为主窗口、跳过任务栏的 winit 窗口（`no_redirection_bitmap` 避免 DWM 重定向带来的闪烁）；内嵌 wry/WebView2 加载 `http://127.0.0.1:{port}/?embed=1` |
-| B 站客户端 | `src/bili.rs` | reqwest 客户端（rustls）、匿名指纹（`buvid3/buvid4`）、WBI 签名、Cookie（`SESSDATA`）、热门/排行/分区近期热门 `newlist_rank`/分区投稿 `newlist`/二级分区降级链 `zone_feed`/搜索/详情/playurl/相关推荐/评论/标签/账号 |
+| B 站客户端 | `src/bili.rs` | reqwest 客户端（rustls）+ 独立媒体客户端 `media_http`、匿名指纹（`buvid3/buvid4`）、WBI 签名、Cookie（`SESSDATA`）、热门/排行/分区近期热门 `newlist_rank`/分区投稿 `newlist`/二级分区降级链 `zone_feed`/搜索/详情/playurl（UGC + PGC 回退、备用 CDN、试看标注）/相关推荐/评论/标签/账号 |
 | 后端聚合 | `src/backend.rs` | 持有 `BiliClient`、`StateStore`、feed 缓存（TTL 180 秒，空结果不缓存，网络失败退回旧缓存）、图片内存缓存、`Hub` 客户端集合、`UiEvent` 通道（通知 CPUI） |
 | HTTP/WS 服务 | `src/server.rs` | axum 路由：REST API、`/ws`、`/api/img`、`/api/media`、静态前端（debug 磁盘优先 / release 内嵌优先）、CORS |
 | 持久化 | `src/store.rs` | `state.json` 原子写入（写 `.tmp` 再 rename），收藏、历史（最多 60 条）、设置 |
@@ -98,7 +98,8 @@ BiliApp（app.rs）
 | 旧分区榜 | `/x/web-interface/ranking/region?rid=<tid>` | 二级分区降级链最后兜底 |
 | 搜索 | `/x/web-interface/wbi/search/type?search_type=video&keyword=&page=&page_size=20` | WBI 签名 + `buvid3/buvid4` Cookie；标题中的 `<em class="keyword">` 由 `util::strip_html` 清理 |
 | 详情 / 分 P | `/x/web-interface/view?bvid=` | 提取 cid、pages、简介、UP、统计 |
-| 播放地址 | `/x/player/playurl?bvid=&cid=&qn=80&fnval=16&fourk=1&platform=html5&high_quality=1` | 匿名返回 720P 单文件 MP4（`durl[0]`），最多 3 段；包装成本地 `/api/media?u=` 代理地址 |
+| 播放地址 | `/x/player/playurl?bvid=&cid=&qn=80&fnval=16&fnver=0&fourk=1&otype=json&platform=html5&high_quality=1` | 匿名返回单文件 MP4（`durl[0]`），最多 3 段；同时收集 `backup_url` 备用 CDN；失败/为空时去掉 `fnval` 重试 360P 单文件，仍只有 DASH 时退回单条 AVC 视频流（标注 ` · 无声`） |
+| PGC 播放地址 | `/pgc/player/web/playurl?ep_id=&cid=&qn=80&fnval=16&fnver=0&fourk=1&platform=html5&high_quality=1` | 番剧 / 国创 / 电影 / 电视剧 / 纪录片等 PGC 稿件在 `/x/player/playurl` 返回 `-404` 或为空时，先从 `/x/web-interface/view` 的 `data.redirect_url` 解析 `ep_id`，再走此接口（`fnval=16` → 无 `fnval` 360P 单文件 → DASH 兜底）；`is_preview=1` 时按试看片段计算时长并在清晰度标签追加 ` · 试看` |
 | 相关推荐 | `/x/web-interface/archive/related?bvid=` | 用于队列/相关推荐 |
 | 评论 | `/x/v2/reply?type=1&oid=<aid>&sort=2&ps=40` | 取热门评论供 3D 弹幕层 |
 | 标签 | `/x/tag/archive/tags?bvid=` | 详情标签 |
@@ -118,7 +119,7 @@ BiliApp（app.rs）
 
 - **REST**：见 [`API.md`](API.md)。
 - **`/api/img`**：只允许白名单域名；按 `w×h`（64–1280）生成 B 站缩略图后缀，失败回退原图；结果按 `{w}x{h}:{url}` 缓存于内存；响应 `Cache-Control: public, max-age=86400`。
-- **`/api/media`**：校验白名单后透传请求的 `Range` 头到上游，把 `206` 与 `Content-Type / Content-Length / Content-Range / Accept-Ranges / ETag / Last-Modified` 回给浏览器，并补齐 `Accept-Ranges: bytes`；流式转发（`Body::from_stream`）不把整个视频读入内存；`Cache-Control: no-store`。
+- **`/api/media`**：校验白名单后透传请求的 `Range` 头到上游，把 `206` 与 `Content-Type / Content-Length / Content-Range / Accept-Ranges / ETag / Last-Modified` 回给浏览器，并补齐 `Accept-Ranges: bytes`；流式转发（`Body::from_stream`）不把整个视频读入内存；`Cache-Control: no-store`。容错链：候选直链 = 首选 `u` + `b` 中的备用 CDN（各自 URL 解码、白名单过滤、去重），依次尝试；全部失败且带 `bv` + `seg` 时调用 `Backend::refresh_media_sources` 重新解析一次并去重追加再试；视频流统一使用 `BiliClient::media_http`（连接超时 10s、空闲读取超时 30s、无总超时，`Accept-Encoding: identity`），避免长视频被 25s 总超时掐断。
 - **`/ws`**：使用 `WebSocketUpgrade`；注册到 `Hub` 后启动发送任务（`mpsc::UnboundedReceiver<String>` → WS 文本帧），接收到的合法 JSON 文本帧转成 `UiEvent::Stage` 发给 CPUI；断开时注销并只在最后一个客户端离开时通知 `StageDisconnected`。
 - **静态资源**：`disk_dist_dir()` 先看 `BILISTAGE_WEB_DIST`，再看 `CARGO_MANIFEST_DIR/web/dist`；**debug 构建**优先磁盘（改前端刷新即生效），**release 构建**默认只用 `build.rs` 内嵌的 `EMBEDDED_ASSETS`；找不到具体文件时回退 `index.html`（SPA），并设置 `immutable` 长缓存（`assets/`）或 `no-cache`。
 - **白名单域名**：`hdslb.com`、`bilibili.com`、`bilivideo.com`、`bilivideo.cn`、`biliapi.net`、`biliapi.com`、`akamaized.net`、`szbdyd.com`、`biliimg.com` 及其子域，仅 `http/https`。
@@ -241,6 +242,6 @@ BiliApp（app.rs）
 
 1. **WebView2 依赖**：Win11 自带；缺失时可退回浏览器独立网页版。
 2. **CPUI 与 WebView2 是两个窗口**：缩放、拖动由 `stage-host` 每 16ms 轮询对齐；极少数情况下拖动窗口边缘可能看到 1 帧延迟，属于双窗口方案的固有代价。
-3. **playurl 仅 html5 单文件**：换取零额外解密/合流依赖与稳定 720P；代价是没有 1080P+ DASH。
+3. **playurl 以 html5 单文件为主**：换取零额外解密/合流依赖与稳定 720P；客户端只做备份与降级：UGC 走 `/x/player/playurl`，PGC 自动回退 `/pgc/player/web/playurl`，DASH 仅作为没有 `durl` 时的无声兜底，不引入 1080P+ 分离流合流。
 4. **弹幕来自热门评论**：没有接入实时弹幕流（需要 protobuf/gRPC 与更复杂的协议），用热门评论模拟漂浮弹幕，观感与离线可复现性更好。
 5. **媒体代理不做磁盘缓存**：视频走 Range 透传，不在本地落盘，避免版权与大体积缓存问题；图片为内存 LRU/Map 缓存，重启即清。

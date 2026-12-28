@@ -301,6 +301,59 @@ async fn api_img(State(b): State<Arc<Backend>>, Query(q): Query<ImgQuery>) -> Re
 #[derive(Deserialize)]
 struct MediaQuery {
     u: String,
+    /// 备用 CDN 直链（`|` 分隔、各自 URL 编码）
+    #[serde(default)]
+    b: Option<String>,
+    /// 原始稿件信息：直链过期（上游 403/404）时据此重新解析一次播放地址
+    #[serde(default)]
+    bv: Option<String>,
+    #[serde(default)]
+    cid: Option<u64>,
+    #[serde(default)]
+    seg: Option<usize>,
+}
+
+/// 整理代理请求携带的候选直链（首选 + 备用 CDN），过滤非白名单地址并去重。
+fn media_candidates(q: &MediaQuery) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |u: &str| {
+        let u = u.trim();
+        if !u.is_empty() && is_allowed_host(u) && !out.iter().any(|x| x == u) {
+            out.push(u.to_string());
+        }
+    };
+    push(&q.u);
+    if let Some(b) = &q.b {
+        for raw in b.split('|') {
+            if let Ok(decoded) = urlencoding::decode(raw) {
+                push(decoded.as_ref());
+            }
+        }
+    }
+    out
+}
+
+/// 依次尝试候选直链，返回第一个成功的上游响应。
+async fn open_upstream(
+    backend: &Arc<Backend>,
+    candidates: &[String],
+    range: Option<&str>,
+) -> Result<reqwest::Response, BiliError> {
+    let mut last_err: Option<BiliError> = None;
+    for url in candidates {
+        match backend
+            .bili
+            .upstream_get(url, "https://www.bilibili.com/", range)
+            .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| BiliError::Api {
+        code: 404,
+        message: "没有可用的视频流地址".into(),
+    }))
 }
 
 async fn api_media(
@@ -308,20 +361,38 @@ async fn api_media(
     headers: HeaderMap,
     Query(q): Query<MediaQuery>,
 ) -> Response {
-    if !is_allowed_host(&q.u) {
+    let candidates = media_candidates(&q);
+    if candidates.is_empty() {
         return AppError::bad("不支持的媒体地址").into_response();
     }
     let range = headers
         .get(RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let upstream = match b
-        .bili
-        .upstream_get(&q.u, "https://www.bilibili.com/", range.as_deref())
-        .await
-    {
+    let upstream = match open_upstream(&b, &candidates, range.as_deref()).await {
         Ok(r) => r,
-        Err(e) => return AppError::from(e).into_response(),
+        Err(first_err) => {
+            // 直链签名过期时上游返回 403/404：用 bvid + cid + 分段序号重新解析播放地址再试一次
+            let mut retry: Vec<String> = Vec::new();
+            if let (Some(bv), Some(seg)) = (q.bv.as_deref(), q.seg) {
+                if !bv.is_empty() {
+                    if let Ok(fresh) = b.refresh_media_sources(bv, q.cid.unwrap_or(0), seg).await {
+                        for u in fresh {
+                            if is_allowed_host(&u) && !candidates.contains(&u) && !retry.contains(&u) {
+                                retry.push(u);
+                            }
+                        }
+                    }
+                }
+            }
+            if retry.is_empty() {
+                return AppError::from(first_err).into_response();
+            }
+            match open_upstream(&b, &retry, range.as_deref()).await {
+                Ok(r) => r,
+                Err(_) => return AppError::from(first_err).into_response(),
+            }
+        }
     };
     let status = if upstream.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         StatusCode::PARTIAL_CONTENT

@@ -18,8 +18,8 @@
 | **3D 曲面放映厅** | 视频贴图实时贴到带弧度的曲面巨幕上：自定义 GLSL（曲面弯曲、边缘霓虹、投影光束、浮尘粒子、底部倒影网格）+ Bloom；真实播放 B 站 720P MP4，支持暂停、拖动、音量、静音、曲屏/平面、弹幕、沉浸、自动连播 |
 | **3D 弹幕层** | 抓取视频热门评论，用 9 条固定泳道在前景漂浮滚动；统一速度、字号自适应、防追尾、防重叠 |
 | **原生 CPUI 控制台** | 纯 CPU 立即模式 GUI（`cpui 0.4.3`）：侧栏「内容分区 · 全部主分区」= 热门、全站排行 + 21 个主分区（带子分区的可展开 / 收起，共 128 个二级分区，当前项所在组自动展开）+ 我的收藏 / 观看历史 / 设置，顶栏搜索与刷新，底部播放条与舞台播放状态实时同步；Logo、封面占位与星空电视主视觉由 Canvas 手绘 |
-| **B 站能力** | 全部分区（热门 / 全站排行 / 21 个主分区 / 128 个二级分区，多级降级拉取）、WBI 签名搜索（分页、标题高亮清理）、视频详情与分 P、HTML5 720P 播放地址、相关推荐、热门评论；匿名指纹 `buvid3/buvid4` 与可选 `SESSDATA` |
-| **本地媒体网关** | `/api/img` 图片缩放转码 + 内存缓存（失败自动回退原图）；`/api/media` 视频代理透传 `Range`（206 / Content-Range），WebView2 与浏览器可直接拖动进度 |
+| **B 站能力** | 全部分区（热门 / 全站排行 / 21 个主分区 / 128 个二级分区，多级降级拉取）、WBI 签名搜索（分页、标题高亮清理）、视频详情与分 P、HTML5 720P 播放地址（UGC 稿件与番剧 / 国创 / 电影 / 电视剧 / 纪录片等 PGC 内容均可解析）、相关推荐、热门评论；匿名指纹 `buvid3/buvid4` 与可选 `SESSDATA` |
+| **本地媒体网关** | `/api/img` 图片缩放转码 + 内存缓存（失败自动回退原图）；`/api/media` 视频代理透传 `Range`（206 / Content-Range），自动尝试备用 CDN 直链并在直链过期时重新解析播放地址，WebView2 与浏览器可直接拖动进度 |
 | **本地持久化** | 收藏、观看历史（最多 60 条、续播进度）、设置（画质 / 自动旋转 / 弹幕 / 音量 / SESSDATA）写入 `state.json`；退出重启后仍在 |
 | **独立网页版** | `bili-stage --web` 只启动本地服务，浏览器访问 `http://127.0.0.1:{port}/?standalone=1`，获得完整 3D 舞台 + 内置 Web 外壳（搜索 / 收藏 / 历史 / 设置面板） |
 | **单文件分发** | `build.rs` 把 Vite 构建产物内嵌进 exe，发布目录只需 `bili-stage.exe`；所有运行数据落在自身目录（`data/ logs/ tmp/`），不写 C 盘临时目录 |
@@ -64,7 +64,7 @@
 
 ### 直接运行发布版
 
-1. 解压 `dist/BiliStage-1.1.0-win64.zip` 到任意目录（例如 `D:\Apps\BiliStage`）。
+1. 解压 `dist/BiliStage-1.1.1-win64.zip` 到任意目录（例如 `D:\Apps\BiliStage`）。
 2. 双击 `bili-stage.exe`。首次启动会在 exe 同级创建 `data\`、`logs\`、`tmp\`。
 3. 环境要求：Windows 10 1809+ / Windows 11 x64、**WebView2 Runtime**（Win11 自带；Win10 可安装 Evergreen Runtime）。
 4. 需要联网访问 B 站公开 Web 接口与视频 CDN。
@@ -84,7 +84,7 @@ pwsh -File scripts\build.ps1
 
 - `target\release\bili-stage.exe`（约 9.9 MB，已内嵌 `web\dist` 与图标）
 - `dist\BiliStage\`（`bili-stage.exe` + `README.md` + `LICENSE`，以及运行期 `data\ logs\ tmp\`）
-- `dist\BiliStage-1.1.0-win64.zip`（约 4.6 MB，压缩包内仅含 exe、README、LICENSE）
+- `dist\BiliStage-1.1.1-win64.zip`（约 4.6 MB，压缩包内仅含 exe、README、LICENSE）
 
 > `scripts\build.ps1` 打包时只替换 `dist\BiliStage\` 内的 `bili-stage.exe / README.md / LICENSE`，保留同级 `data\ logs\ tmp\`（收藏、历史、设置与登录态）不被打包或清空。
 
@@ -121,6 +121,7 @@ pwsh -File scripts\build.ps1
 ### 4. 3D 曲面放映厅
 
 - 点击封面进入后自动解析并播放（匿名最高 720P 单文件 MP4，经本地 `/api/media` 代理）。
+- 支持全部分区的可播放内容：普通 UGC 稿件走 `/x/player/playurl`；番剧、国创、电影、电视剧、纪录片等 PGC 稿件会自动通过详情接口识别 `ep_id` 并改走 `/pgc/player/web/playurl`，此前返回「-404 啥都木有」的 PGC 视频现在可以正常播放（见 `shots/14-pgc-play-standalone.jpg`）。
 - 进度会周期性回传到后端并写入观看历史，下次「继续播放」从上次位置接着看。
 - 播放结束会按队列自动连播（队列来自进入放映厅时的列表）；不可播放的视频会 toast 提示并自动跳到下一个。
 - 快捷键：
@@ -270,7 +271,7 @@ bili-stage/
 │  ├─ ARCHITECTURE.md  架构、渲染管线与关键实现说明
 │  └─ API.md           REST 与 WebSocket 协议参考
 ├─ shots/         本机真实截图（README / 文档引用）
-├─ dist/          打包产物（BiliStage\ 与 BiliStage-1.1.0-win64.zip）
+├─ dist/          打包产物（BiliStage\ 与 BiliStage-1.1.1-win64.zip）
 ├─ .runtime/      仅开发期：data / logs / tmp / npm-cache / webview2（已 gitignore）
 └─ README.md / LICENSE
 ```
@@ -300,7 +301,7 @@ pwsh -File scripts\build.ps1
 
 - `build.rs` 监听的是 `web/dist` 目录本身；若只替换了 `web/dist/assets` 内同名文件导致 Cargo 没触发重编，执行 `cargo clean -p bili-stage` 或 `cargo build --release` 前 touch `web/dist` 即可。
 - 仓库默认不跟踪 `web/dist` 与 `dist/`；克隆后先 `npm run build` 再 `cargo build`（内嵌资源表在无 `web/dist` 时为空，运行时仍有磁盘前端回退）。
-- 没有 Rust 工具链时直接运行 `dist\BiliStage-1.1.0-win64.zip` 里的 exe 即可。
+- 没有 Rust 工具链时直接运行 `dist\BiliStage-1.1.1-win64.zip` 里的 exe 即可。
 
 ---
 
@@ -316,7 +317,9 @@ pwsh -File scripts\build.ps1
 ## 已知限制与排错
 
 - **清晰度**：匿名使用 `platform=html5&high_quality=1` 单文件 MP4，实测稳定 720P；填写 `SESSDATA` 后上游若返回更高清晰度会自动采用，但 html5 接口通常仍以 720P 为上限，1080P+ 分离流（DASH/HEVC/AV1）不在当前版本范围。
-- **内容范围**：只使用 B 站公开 Web 接口，不提供直播、登录扫码、投稿、投币、评论发送等功能；部分视频（地区限制、付费、互动视频、纯番剧）可能拿不到 playurl，此时舞台会 toast 提示并跳到下一个。
+- **PGC 内容与试看**：番剧 / 国创 / 电影 / 电视剧 / 纪录片等 PGC 稿件改走 `/pgc/player/web/playurl`；匿名访问时部分新番或会员电影只返回官方试看片段，清晰度标签会明确标注「· 试看」，完整剧集通常为 360P 单文件 MP4。若 PGC 接口只提供 DASH 而不给单文件 MP4，会退回单条 AVC 视频流（无声，标签带「· 无声」），不会出现画面空白。大会员专享且匿名无权的内容（上游 `-10403`）会给出明确提示。
+- **内容范围**：只使用 B 站公开 Web 接口，不提供直播、登录扫码、投稿、投币、评论发送等功能；地区限制、付费或已下架的视频仍可能拿不到播放地址，此时舞台会 toast 提示并跳到下一个。
+- **媒体代理容错**：`/api/media` 按「首选直链 → `backup_url` 备用 CDN（最多 4 条）→ 用 `bvid + cid + seg` 重新解析一次播放地址」的顺序尝试；视频流使用独立的媒体 HTTP 客户端（不设总超时，只限制连接 10s 与空闲读取 30s），长视频流式转发不会再被 25s 超时中途掐断。
 - **全部分区的数据差异**：主分区走 `ranking/v2`（近 3 天热门榜）；番剧 / 国创 / 资讯没有排行榜，返回的是最新投稿（播放量通常较低）；二级分区在不同网络环境下可能命中近期热门流，或退回父主分区热门池按 `tname` 过滤（此时部分细分投稿较少的分区可能不足 24 条，或混入父分区内同标签的视频）。若短时间内频繁切换大量分区触发 B 站 412 风控，个别分区会显示空态提示，缓存 180 秒过期后或切换其他分区即可恢复。
 - **舞台区域全黑（仅截图时）**：CPUI 是独立窗口，WebView2 是它拥有的另一个原生子窗口，`PrintWindow` 截图中间会是黑的，这是截图 API 的限制，实际显示正常（见 `shots/10-cpui-native-shell.png` 与各舞台截图）。
 - **WebView2 缺失**：启动后舞台区域显示「3D 舞台启动中」，可点「在浏览器打开 3D 网页版」退化为独立网页版；安装 WebView2 Evergreen Runtime 后即可恢复。

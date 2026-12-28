@@ -83,7 +83,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.1.0";
+  private version = "1.1.1";
 
   // 播放状态
   private currentCard: VideoCard | null = null;

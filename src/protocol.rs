@@ -458,6 +458,9 @@ pub struct PlayInfo {
     pub urls: Vec<String>,
     pub segments: Vec<f64>,
     pub size: u64,
+    /// 每段视频对应的备用 CDN 直链（与原始 `urls` 一一对应，仅本地代理内部重试使用，不下发给前端）。
+    #[serde(default, skip_serializing)]
+    pub backups: Vec<Vec<String>>,
     pub accept_quality: Vec<u32>,
     pub accept_description: Vec<String>,
     pub logged_in: bool,
