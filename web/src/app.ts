@@ -104,7 +104,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.6.0";
+  private version = "1.6.1";
 
   // 合流播放
   private lastPlayInfo: PlayInfo | null = null;
@@ -825,9 +825,13 @@ export class StageApp {
       }
       this.lastPlayInfo = playInfo;
       const livePlayable = !!(playInfo.live && isLiveMseSupported(playInfo.live.mime));
+      // PlayInfo.hdr/dolby_vision 是「整部稿件是否提供 HDR/杜比视界档位」的聚合标记，当前档位徽标要按实际 qn 取
+      const currentQuality = Array.isArray(playInfo.qualities)
+        ? playInfo.qualities.find((q) => q.qn === playInfo.quality)
+        : undefined;
       const actualBadges: string[] = [];
-      if (playInfo.hdr) actualBadges.push("HDR");
-      if (playInfo.dolby_vision) actualBadges.push("杜比视界");
+      if (currentQuality ? currentQuality.hdr : playInfo.hdr) actualBadges.push("HDR");
+      if (currentQuality ? currentQuality.dolby_vision : playInfo.dolby_vision) actualBadges.push("杜比视界");
       if (livePlayable) actualBadges.push("实时混流");
       else if (playInfo.merged) actualBadges.push("合流");
       this.cinemaOv.setQuality(playInfo.quality_label || "高清 720P", actualBadges);
@@ -897,9 +901,12 @@ export class StageApp {
       const pending = allowMerge && !!info.merge && info.merge.status !== "done" && !liveReady;
       if (!pending) return info;
       const label = info.quality_label || "所选清晰度";
+      const targetQuality = Array.isArray(info.qualities)
+        ? info.qualities.find((q) => q.qn === (info.merge?.quality ?? info.quality))
+        : undefined;
       const badges: string[] = [];
-      if (info.hdr) badges.push("HDR");
-      if (info.dolby_vision) badges.push("杜比视界");
+      if (targetQuality ? targetQuality.hdr : info.hdr) badges.push("HDR");
+      if (targetQuality ? targetQuality.dolby_vision : info.dolby_vision) badges.push("杜比视界");
       badges.push("合流");
       this.cinemaOv.setQuality(label, badges);
       if (this.lastPlayback) {
@@ -972,16 +979,21 @@ export class StageApp {
     const qualities = Array.isArray(playInfo.qualities) ? playInfo.qualities : [];
     if (qualities.length > 0) {
       const curQn = playInfo.quality;
+      // ffmpeg 就绪且该档 DASH 音视频齐备时，即使当前 PlayInfo 是回退链路（merge=0）下发的，
+      // 点击档位也会以 merge=1 重新解析实时混流，不能在菜单里禁用或误标「需 ffmpeg」
+      const ffmpegReady = !!this.downloads.ffmpeg;
       for (const q of qualities) {
         const tags = [...(q.tags || [])];
         let note = q.note || "";
-        if (q.playable && q.needs_merge && !note.includes("ffmpeg")) {
-          // 检测到 ffmpeg 时 DASH 档位可由后台实时混流播放
+        const ffmpegKnownMissing = note.includes("ffmpeg");
+        const canLiveMerge = ffmpegReady && !ffmpegKnownMissing && !!q.merge_playable && !!q.needs_merge;
+        const playable = !!q.playable || canLiveMerge;
+        if (canLiveMerge) {
           if (!tags.some((t) => t.includes("混流") || t.includes("合流"))) tags.push("实时混流");
-          if (!note) note = "点击后实时混流播放（边下边混，首次自动缓存）";
-        } else if (!q.playable) {
+          note = "实时混流播放（边下边混，首次自动缓存）";
+        } else if (!playable) {
           if (q.downloadable && q.needs_merge) {
-            note = note.includes("ffmpeg") ? note : "仅下载可用（需 ffmpeg 合流播放）";
+            note = ffmpegKnownMissing ? note : "仅下载可用（需 ffmpeg 合流播放）";
           } else if (!note) {
             note = "当前不可播放";
           }
@@ -993,7 +1005,7 @@ export class StageApp {
           label: q.label,
           tags,
           note: note || undefined,
-          disabled: !q.playable,
+          disabled: !playable,
           current: q.qn === curQn || q.short === actualSlug,
         });
       }
@@ -1075,7 +1087,10 @@ export class StageApp {
   /** 切换视频清晰度：保存偏好并立即按新清晰度重新解析播放地址。 */
   private async changeVideoQuality(raw: string) {
     const quality = normalizeQualityPref(raw);
-    if (quality === normalizeQualityPref(this.settings.video_quality)) return;
+    const saved = normalizeQualityPref(this.settings.video_quality);
+    // 仅在「保存的偏好」和「当前实际生效偏好」都是这一档时才跳过；
+    // 实时混流失败回退到 auto 时保存的偏好仍是原高档位，再次点击该档必须重新尝试
+    if (quality === saved && quality === normalizeQualityPref(this.currentQualityPref)) return;
     this.settings = { ...this.settings, video_quality: quality };
     this.applyPublicSettings(this.settings);
     if (!this.embed) {
@@ -1083,16 +1098,8 @@ export class StageApp {
         quality === "auto"
           ? "自动（最高可得）"
           : /^qn\d+$/.test(quality)
-            ? `${qualityShortForQn(Number(quality.slice(2)))}P`
-            : quality === "hdr"
-              ? "真彩 HDR"
-              : quality === "dolby"
-                ? "杜比视界"
-                : quality === "4k"
-                  ? "4K 超清"
-                  : quality === "8k"
-                    ? "8K 超高清"
-                    : `${quality}P`;
+            ? qualityShortForQn(Number(quality.slice(2)))
+            : `${quality}P`;
       this.showStageToast(`视频清晰度已切换为 ${label}`);
     }
     void api
