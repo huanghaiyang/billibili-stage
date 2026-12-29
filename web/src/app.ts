@@ -1,5 +1,6 @@
 import { api, WsClient, wsUrl } from "./api";
 import { DanmakuController } from "./danmaku";
+import { isLiveMseSupported } from "./mse";
 import { CinemaScene } from "./three/CinemaScene";
 import { StageEngine } from "./three/engine";
 import { ExploreScene } from "./three/ExploreScene";
@@ -102,7 +103,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.4.0";
+  private version = "1.5.0";
 
   // 合流播放
   private lastPlayInfo: PlayInfo | null = null;
@@ -817,10 +818,12 @@ export class StageApp {
         throw err;
       }
       this.lastPlayInfo = playInfo;
+      const livePlayable = !!(playInfo.live && isLiveMseSupported(playInfo.live.mime));
       const actualBadges: string[] = [];
       if (playInfo.hdr) actualBadges.push("HDR");
       if (playInfo.dolby_vision) actualBadges.push("杜比视界");
-      if (playInfo.merged) actualBadges.push("合流");
+      if (livePlayable) actualBadges.push("实时混流");
+      else if (playInfo.merged) actualBadges.push("合流");
       this.cinemaOv.setQuality(playInfo.quality_label || "高清 720P", actualBadges);
       this.cinemaOv.setQualityOptions(this.buildQualityMenu(playInfo), quality);
       this.cinemaOv.setDownloadData({
@@ -833,10 +836,12 @@ export class StageApp {
       });
       this.cinemaOv.setLoading(
         true,
-        playInfo.merged ? "正在接入合流视频流…" : "正在接入视频流…",
-        playInfo.merged
-          ? "本地合流成片已就绪 · 正在预热曲面巨幕"
-          : "视频流经本地代理转发 · 正在预热曲面巨幕",
+        livePlayable ? "正在实时混流…" : playInfo.merged ? "正在接入合流视频流…" : "正在接入视频流…",
+        livePlayable
+          ? "DASH 音视频边下边混 · 正在预热曲面巨幕"
+          : playInfo.merged
+            ? "本地合流成片已就绪 · 正在预热曲面巨幕"
+            : "视频流经本地代理转发 · 正在预热曲面巨幕",
       );
 
       api
@@ -866,8 +871,9 @@ export class StageApp {
   }
 
   /**
-   * 解析播放地址；若选中的高清档位需要后台 DASH 合流，则显示进度并轮询 `/api/merge/<id>`，
-   * 合流完成后重新请求 `/api/play?merge=1` 拿到本地 `/api/merged/<id>.mp4` 地址。
+   * 解析播放地址；若选中的高清档位需要后台 DASH 合流：
+   * - 浏览器 MSE 支持该编码时，直接返回带 `live` 的 PlayInfo，由放映厅边下边混秒开；
+   * - 不支持时显示缓存进度并轮询 `/api/merge/<id>`，合流完成后重新请求拿到 `/api/merged/<id>.mp4`。
    */
   private async fetchPlayableInfo(
     token: number,
@@ -880,7 +886,9 @@ export class StageApp {
       if (token !== this.openToken) return null;
       const info = await api.play(bvid, cid, quality, allowMerge);
       if (token !== this.openToken) return null;
-      const pending = allowMerge && !!info.merge && info.merge.status !== "done";
+      // 实时混流可用时直接进入 MSE 边下边播，不再等待完整缓存
+      const liveReady = !!(info.live && isLiveMseSupported(info.live.mime));
+      const pending = allowMerge && !!info.merge && info.merge.status !== "done" && !liveReady;
       if (!pending) return info;
       const label = info.quality_label || "所选清晰度";
       const badges: string[] = [];
@@ -934,11 +942,11 @@ export class StageApp {
       return;
     }
     if (prog.status === "preparing") {
-      this.cinemaOv.setLoading(true, title, "正在准备合流任务 · 首次播放需缓存音视频流", 0.02);
+      this.cinemaOv.setLoading(true, title, "正在准备实时混流任务 · 首次播放后自动缓存", 0.02);
       return;
     }
     if (prog.status === "merging") {
-      this.cinemaOv.setLoading(true, title, "音视频合流中 · 即将接入 3D 曲面巨幕", 0.96);
+      this.cinemaOv.setLoading(true, title, "正在封装本地缓存成片 · 即将接入 3D 曲面巨幕", 0.96);
       return;
     }
     const pct = Math.max(0, Math.min(100, Math.round((prog.progress || 0) * 100)));
@@ -962,9 +970,9 @@ export class StageApp {
         const tags = [...(q.tags || [])];
         let note = q.note || "";
         if (q.playable && q.needs_merge && !note.includes("ffmpeg")) {
-          // 检测到 ffmpeg 时 DASH 档位可由后台合流播放
-          if (!tags.some((t) => t.includes("合流"))) tags.push("合流");
-          if (!note) note = "点击后自动合流播放（首次需缓存）";
+          // 检测到 ffmpeg 时 DASH 档位可由后台实时混流播放
+          if (!tags.some((t) => t.includes("混流") || t.includes("合流"))) tags.push("实时混流");
+          if (!note) note = "点击后实时混流播放（边下边混，首次自动缓存）";
         } else if (!q.playable) {
           if (q.downloadable && q.needs_merge) {
             note = note.includes("ffmpeg") ? note : "仅下载可用（需 ffmpeg 合流播放）";
@@ -1173,14 +1181,20 @@ export class StageApp {
   }
 
   private onCinemaError(message: string) {
-    // 合流档位（尤其 HEVC / HDR / 杜比视界）可能不被当前 WebView2 解码：自动退回单文件清晰度重试一次
-    if (!this.mergeDisabledForOpen && !this.lastPlayInfo?.merge && this.lastPlayInfo?.merged && this.currentCard) {
-      const card = this.currentCard;
+    // 合流/实时混流档位（尤其 HEVC / HDR / 杜比视界）可能不被当前 WebView2 解码：自动退回单文件清晰度重试一次
+    const highTierLost =
+      !this.mergeDisabledForOpen &&
+      !!this.lastPlayInfo &&
+      (this.lastPlayInfo.merged || !!this.lastPlayInfo.live) &&
+      !!this.currentCard;
+    if (highTierLost) {
+      const card = this.currentCard!;
       const time = this.cinema.getTime() || this.currentResume || 0;
       if (this.lastPlayback) {
         this.lastPlayback = { ...this.lastPlayback, error: "", playing: false };
       }
-      this.showStageToast(`合流档位无法在播放器解码（${truncate(message || "未知错误", 24)}），已回退到单文件清晰度`, true);
+      const lostKind = this.lastPlayInfo?.live ? "实时混流" : "合流";
+      this.showStageToast(`${lostKind}档位无法在播放器解码（${truncate(message || "未知错误", 24)}），已回退到单文件清晰度`, true);
       this.lastErrorNotified = "";
       // 回退时用 auto 让旧链路挑当前账号可得的最好单文件档位（不修改用户保存的清晰度偏好）
       void this.enterCinema(card, time, {

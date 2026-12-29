@@ -9,13 +9,13 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, mpsc};
 
-use crate::bili::{BiliClient, BiliError, DownloadKind, thumb_url};
+use crate::bili::{BiliClient, BiliError, DownloadKind, DownloadStream, thumb_url};
 use crate::download::DownloadState;
-use crate::merge::{MergeManager, merge_cache_key};
+use crate::merge::{MergeManager, merge_cache_key, mse_mime_for};
 use crate::protocol::{
-    AccountInfo, CommentsResponse, DownloadsResponse, FeedResponse, HistoryItem, PlayInfo,
-    PublicSettings, RelatedResponse, SearchResponse, Settings, SettingsPatch, StateSnapshot,
-    VideoCard, VideoDetail, category_info,
+    AccountInfo, CommentsResponse, DownloadsResponse, FeedResponse, HistoryItem, LiveStreamInfo,
+    PlayInfo, PublicSettings, RelatedResponse, SearchResponse, Settings, SettingsPatch,
+    StateSnapshot, VideoCard, VideoDetail, category_info,
 };
 use crate::store::{ImageCache, Store, is_allowed_host};
 use crate::util::now_ts;
@@ -297,11 +297,13 @@ impl Backend {
     }
 
     /// 统一播放入口：`merge=true` 且本机检测到 ffmpeg 时，仅提供 DASH 分离音视频流的高清档位
-    /// （480P 及以上、1080P60、4K、HDR 等）会在后台下载音视频并用 ffmpeg 合流为本地 MP4，
-    /// 完成前返回 `merge` 进度供前端轮询，完成后 `urls` 指向 `/api/merged/<id>.mp4`。
+    /// （480P 及以上、1080P60、4K、HDR 等）会启动后台 ffmpeg 实时混流：
     ///
+    /// - 尚未缓存成片时返回 `live`（`/api/live/<id>.mp4` 的 MSE fMP4 地址与 MIME），前端边下边播秒开；
+    ///   同时返回 `merge` 进度，供不支持 MSE 的编码回退为等待缓存完成；
+    /// - ffmpeg 读完后自动封装为 `<data_dir>/merge/<id>.mp4` 缓存，之后 `urls` 直接指向 `/api/merged/<id>.mp4`；
     /// - 单文件更合适（如匿名「自动」选 720P 单文件）时与原播放链路完全一致；
-    /// - `auto=true` 时会在单文件与 DASH 中选 qn 更高者，因此登录用户「自动」可直接合流播放最高档；
+    /// - `auto=true` 时会在单文件与 DASH 中选 qn 更高者，因此登录用户「自动」可直接实时混流播放最高档；
     /// - 未检测到 ffmpeg 时自动退回原单文件/无声兜底链路，清晰度目录仍如实标注需 ffmpeg。
     pub async fn playback(
         self: &Arc<Self>,
@@ -341,13 +343,20 @@ impl Backend {
                 info.backups.clear();
                 info.merged = false;
                 info.merge = None;
-                let progress = self.merge.get_or_start(
+                info.live = None;
+                // ffmpeg 通过本地 /api/media 代理读取分离音视频流（代理内部自动处理 Referer、备用 CDN 与直链刷新）
+                let live_mime = mse_mime_for(&video.codecs, &audio.codecs);
+                let total_hint = if est_size > 0 { est_size } else { info.size };
+                let video_proxy = self.wrap_stream_input(video, bvid, cid, plan.quality);
+                let audio_proxy = self.wrap_stream_input(audio, bvid, cid, plan.quality);
+                let progress = self.merge.get_or_start_live(
                     self,
                     key.clone(),
                     plan.quality,
                     plan.quality_label.clone(),
-                    video.clone(),
-                    audio.clone(),
+                    total_hint,
+                    video_proxy,
+                    audio_proxy,
                 );
                 if progress.status == "done" {
                     if progress.downloaded > 0 {
@@ -364,6 +373,25 @@ impl Backend {
                 } else {
                     info.urls.clear();
                     info.segments.clear();
+                    let duration = if info.duration > 0 {
+                        info.duration as f64
+                    } else {
+                        plan.duration as f64
+                    };
+                    if !live_mime.is_empty() {
+                        info.live = Some(LiveStreamInfo {
+                            id: key.clone(),
+                            url: format!(
+                                "{}/api/live/{}.mp4",
+                                self.base_url(),
+                                urlencoding::encode(&key)
+                            ),
+                            mime: live_mime,
+                            duration,
+                            quality: plan.quality,
+                            quality_label: plan.quality_label.clone(),
+                        });
+                    }
                     info.merge = Some(progress);
                 }
                 return Ok(info);
@@ -372,6 +400,47 @@ impl Backend {
 
         self.wrap_media_urls(&mut info, bvid, cid, qn);
         Ok(info)
+    }
+
+    /// 把 DASH 单路音/视频流包装成本地 `/api/media` 代理地址（含 `b=` 备用 CDN 参数），供 ffmpeg 实时混流读取。
+    fn wrap_stream_input(
+        &self,
+        stream: &DownloadStream,
+        bvid: &str,
+        cid: u64,
+        qn: u32,
+    ) -> DownloadStream {
+        let base = self.base_url();
+        let bv_enc = urlencoding::encode(bvid).into_owned();
+        let urls = match stream.urls.first() {
+            Some(first) => {
+                let mut url = format!(
+                    "{base}/api/media?u={}&bv={bv_enc}&seg=0&qn={qn}",
+                    urlencoding::encode(first)
+                );
+                if cid != 0 {
+                    url.push_str(&format!("&cid={cid}"));
+                }
+                let backups: Vec<String> = stream
+                    .urls
+                    .iter()
+                    .skip(1)
+                    .map(|b| urlencoding::encode(b).into_owned())
+                    .collect();
+                if !backups.is_empty() {
+                    url.push_str("&b=");
+                    url.push_str(&backups.join("|"));
+                }
+                vec![url]
+            }
+            None => Vec::new(),
+        };
+        DownloadStream {
+            urls,
+            size: stream.size,
+            bandwidth: stream.bandwidth,
+            codecs: stream.codecs.clone(),
+        }
     }
 
     /// 把 B 站直链包装成本地 `/api/media` 代理地址，并清空仅供内部重试使用的备用直链。
@@ -424,7 +493,7 @@ impl Backend {
                 }
             } else if ffmpeg_ready {
                 q.playable = true;
-                q.note = "合流播放（首次自动缓存，之后秒开）".into();
+                q.note = "实时混流播放（边下边混，首次自动缓存）".into();
             } else if q.playable {
                 q.note = "当前为无声兜底流；安装 ffmpeg 可合流播放".into();
             } else {

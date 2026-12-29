@@ -42,7 +42,7 @@
   "settings": PublicSettings,
   "account": { "logged_in": false, "uname": "", "mid": 0, "face": "", "level": 0 },
   "data_dir": "D:\\sgames\\bili-stage\\.runtime\\data",
-  "version": "1.4.0"
+  "version": "1.5.0"
 }
 ```
 
@@ -57,9 +57,10 @@
 | GET | `/api/feed` | `category`（默认 `popular`）、`refresh`（`true/false`，默认 false） | `FeedResponse` |
 | GET | `/api/search` | `q`（必填）、`page`（默认 1） | `SearchResponse` |
 | GET | `/api/video` | `bvid` | `VideoDetail` |
-| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid）、`quality`（可选：`auto` / `1080` / `720` / `480` / `360`，或扩展写法 `qn125` / `HDR` / `DV` / `4K` / `1080P60` / `1080P+` / `8K` 等）、`qn`（可选，B 站清晰度编号 16–127，优先于 `quality`）、`merge`（可选，`1/true/yes` 开启合流播放，见 2.4） | `PlayInfo`（含完整 `qualities` 清晰度目录与 HDR / 杜比视界 / 8K / 4K / 60帧 / 杜比音效 标记，以及合流进度/本地成片信息，见 2.4；UGC 稿件失败或为空时自动识别 PGC `ep_id` 改走番剧接口；非法 `quality` 返回 `400 不支持的清晰度`） |
-| GET | `/api/merge/{id}` | — | `MergeProgress`（合流播放任务状态与进度，见 2.4 / 2.10；未知 `id` 返回 404） |
-| GET | `/api/merged/{name}` | 请求头 `Range` 可选 | 合流成片 MP4 本地流（200 / 206 / 416；`name` 为 `<缓存键>.mp4`，非法或不存在返回 404） |
+| GET | `/api/play` | `bvid`、`cid`（可选，默认取详情中的 cid）、`quality`（可选：`auto` / `1080` / `720` / `480` / `360`，或扩展写法 `qn125` / `HDR` / `DV` / `4K` / `1080P60` / `1080P+` / `8K` 等）、`qn`（可选，B 站清晰度编号 16–127，优先于 `quality`）、`merge`（可选，`1/true/yes` 开启合流 / 实时混流播放，见 2.4） | `PlayInfo`（含完整 `qualities` 清晰度目录与 HDR / 杜比视界 / 8K / 4K / 60帧 / 杜比音效 标记，以及实时混流 `live` / 合流进度 / 本地成片信息，见 2.4；UGC 稿件失败或为空时自动识别 PGC `ep_id` 改走番剧接口；非法 `quality` 返回 `400 不支持的清晰度`） |
+| GET | `/api/live/{name}` | — | 实时混流 fMP4 流（`name` 为 `<缓存键>.mp4`，`200`、`Content-Type: video/mp4`、`Accept-Ranges: none`、chunked 无 `Content-Length`，随 ffmpeg 输出持续追加；缓冲不存在返回 404，见 2.10） |
+| GET | `/api/merge/{id}` | — | `MergeProgress`（实时混流 / 合流任务状态与进度，见 2.4 / 2.10；未知 `id` 返回 404） |
+| GET | `/api/merged/{name}` | 请求头 `Range` 可选 | 封装后的合流成片 MP4 本地流（200 / 206 / 416；`name` 为 `<缓存键>.mp4`，非法或不存在返回 404） |
 | GET | `/api/downloads` | — | `DownloadsResponse`（任务列表、保存目录、ffmpeg 可用性、进行中任务数，见 2.9） |
 | POST | `/api/downloads` | `DownloadRequest`：`bvid`（必填）、`cid?`、`title?`、`author?`、`cover?`、`quality?`（同 `/api/play` 的扩展写法，缺省 `auto`）、`qn?`（优先于 `quality`） | 新建的 `DownloadJob`（立即返回，后台异步下载；进度通过 WS 广播） |
 | POST | `/api/downloads/cancel` | `{ "id": string }` | `DownloadsResponse`（取消进行中或排队中的任务；不存在或已结束返回 400） |
@@ -200,41 +201,57 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 | `label` / `short` / `description` / `format_label` / `superscript` | string | 展示名、短名（360P / 720P / 1080P / 4K / HDR / 杜比视界 / 8K）、`accept_description`、`support_formats.new_description`、角标（如「高码率」「60帧」） |
 | `codecs` | string[] | 该档位可用编码（`avc1` / `hvc1` / `av01` / `dvh1`） |
 | `hdr` / `dolby_vision` / `eight_k` | bool | 是否 HDR 真彩 / 杜比视界 / 8K |
-| `playable` | bool | 当前登录态下能否直接播放（v1.4：在 `/api/play?merge=1` 且检测到 ffmpeg 时，仅 DASH 提供的档位只要 `merge_playable` 即为 `true`；其余情况为单文件 MP4 / 现有播放链路可播） |
-| `merge_playable` | bool | v1.4：该档位是否具备合流播放条件（`needs_merge && downloadable && DASH 有音轨 && 非试看越权档位`）；与 ffmpeg 是否可用无关，是否可点播由 `playable` + `note` 体现 |
+| `playable` | bool | 当前登录态下能否直接播放（v1.5：在 `/api/play?merge=1` 且检测到 ffmpeg 时，仅 DASH 提供的档位只要 `merge_playable` 即为 `true`（走实时混流或命中缓存）；其余情况为单文件 MP4 / 现有播放链路可播） |
+| `merge_playable` | bool | 该档位是否具备合流 / 实时混流条件（`needs_merge && downloadable && DASH 有音轨 && 非试看越权档位`）；与 ffmpeg 是否可用无关，是否可点播由 `playable` + `note` 体现 |
 | `downloadable` | bool | 当前登录态下能否下载此档（durl 单文件直下，或 DASH 视频流 + 音频流合并） |
 | `needs_merge` | bool | 下载是否需要 ffmpeg 音视频合流（仅 DASH 提供该档位） |
-| `note` | string | 不可用原因或播放/下载方式提示，取值随请求与 ffmpeg 可用性变化：可合流档位（`merge_playable=true`）在 `/api/play?merge=1` 且检测到 ffmpeg 时为「合流播放（首次自动缓存，之后秒开）」；未带 `merge=1` 且检测到 ffmpeg 时为「需合流播放（/api/play?merge=1）」；未检测到 ffmpeg 时，可走无声兜底流的档位为「当前为无声兜底流；安装 ffmpeg 可合流播放」，其余为「需安装 ffmpeg 才能合流播放（仍可下载）」；其他档位为「需登录」「需大会员」「需登录 · 大会员」等 |
+| `note` | string | 不可用原因或播放/下载方式提示，取值随请求与 ffmpeg 可用性变化：可合流档位（`merge_playable=true`）在 `/api/play?merge=1` 且检测到 ffmpeg 时为「实时混流播放（边下边混，首次自动缓存）」；未带 `merge=1` 且检测到 ffmpeg 时为「需合流播放（/api/play?merge=1）」；未检测到 ffmpeg 时，可走无声兜底流的档位为「当前为无声兜底流；安装 ffmpeg 可合流播放」，其余为「需安装 ffmpeg 才能合流播放（仍可下载）」；其他档位为「需登录」「需大会员」「需登录 · 大会员」等 |
 | `tags` | string[] | 徽标：`HDR` / `杜比视界` / `4K` / `8K` / `60帧` / `高码率` / `杜比音效` |
 
 `PlayInfo` 同时在顶层汇总：`qualities: QualityOption[]`、`hdr: bool`、`dolby_vision: bool`、`dolby_audio: bool`、`support_tags: string[]`。PGC 试看稿件的高档位若超出当前账号试看权限，会保留在目录中但 `playable/downloadable=false`、`note="需大会员"`（需要登录时含「需登录」），仅 `qn <= 实际 quality` 的档位可播可下。若元数据探测失败不影响正常播放，`qualities` 至少包含当前实际档位。
 
-**合流播放（`merge=1`，v1.4）**：请求带 `merge`（`1` / `true` / `yes`）时，后端用同一份 playurl / 探测结果得到播放计划 `PlaybackPlan`：
+**合流 / 实时混流播放（`merge=1`，v1.4 起，v1.5 增实时混流）**：请求带 `merge`（`1` / `true` / `yes`）时，后端用同一份 playurl / 探测结果得到播放计划 `PlaybackPlan`：
 
-- 若最佳计划是**单文件**（如 `auto` 选中的单文件 MP4，或所选档位有 durl）：响应与普通请求一致，`merged=false`、无 `merge` 字段，`urls` 为 `/api/media?...` 本地代理。
-- 若最佳计划是 **DASH 分离音视频流**且检测到 ffmpeg：后端为该成片建立合流任务（缓存键 `<bvid>-<cid>-<qn>-<md5(codecs/size/bandwidth/audio/duration) 前 10 位>`），首次请求返回 `urls=[]`、`merged=false`、`merge=MergeProgress`（`status` 为 `preparing` / `downloading` / `merging` / `done` / `error`，含 `phase / progress / downloaded / total / speed / error / quality / quality_label`），前端轮询 `GET /api/merge/{id}` 直到完成；同一缓存键的并发请求会复用同一个任务。完成后再次请求 `/api/play?...&merge=1` 即返回 `merged=true`、`urls=["http://127.0.0.1:{port}/api/merged/{id}.mp4"]`、`size` 为成片实际字节数、`segments=[实际时长]`、`format="mp4"`、`hdr/dolby_vision` 取实际档位，且不再带 `merge` 字段。
+- 若最佳计划是**单文件**（如 `auto` 选中的单文件 MP4，或所选档位有 durl）：响应与普通请求一致，`merged=false`、无 `merge`/`live` 字段，`urls` 为 `/api/media?...` 本地代理。
+- 若最佳计划是 **DASH 分离音视频流**且检测到 ffmpeg：
+  - 若该缓存键的封装成片 `<id>.mp4` 已存在：`merged=true`、`urls=["http://127.0.0.1:{port}/api/merged/{id}.mp4"]`、`size` 为成片实际字节数、`segments=[实际时长]`、`format="mp4"`、`hdr/dolby_vision` 取实际档位，`merge` 与 `live` 均省略。
+  - 否则启动或复用同一个实时混流任务（缓存键 `<bvid>-<cid>-<qn>-<md5(codecs/size/bandwidth/audio/duration) 前 10 位>`）：后端用 ffmpeg 将 DASH 视频流 + 音频流边下边混为 fragmented MP4，写入 `<data_dir>/merge/<id>.live.part` 并经 `/api/live/<id>.mp4` 持续流出。首次请求返回 `merged=false`、`urls=[]`、`merge=MergeProgress`（`status` 为 `preparing` / `streaming` / `downloading` / `merging` / `done` / `error`，含 `phase / progress / downloaded / total / speed / error / quality / quality_label`），当 MSE MIME 可构造时同时返回 `live=LiveStreamInfo`：
+    - **支持 MSE 的前端**：直接 `video.src = live.url` 的 `MediaSource` 边收边播（无需轮询等待封装），用 `live.duration` 提前显示完整时长，`GET /api/merge/{id}` 仅作状态参考。
+    - **不支持该 MSE 编码时**：前端轮询 `GET /api/merge/{id}` 直到完成，再重新请求 `/api/play?...&merge=1` 拿到 `/api/merged/<id>.mp4`（`merged=true`、`live` 省略）。
+  - 实时流读完后任务进入 `merging`，用 ffmpeg 无损 remux 为带 `+faststart` 的 `<id>.mp4`（先写 `<id>.final.part` 再 rename），`status=done` 后再次请求 `/api/play?...&merge=1` 即命中缓存；`.live.part` 成功后保留 45 秒供尾部读取再删除，失败立即删除。
 - 若未检测到 ffmpeg：即使带 `merge=1` 也不做合流，直接走原单文件 / 无声 DASH 兜底链路；`qualities` 中对应项 `playable=false`，`note` 说明需要安装 ffmpeg（仍可下载）。若解析合流计划失败（例如该档位的 DASH 流没有可用音轨，或上游不返回任何可用流），`/api/play?merge=1` 返回 502 错误，前端收到后自动回退到 `quality=auto&merge=0` 的单文件播放并 toast 提示。
-- `auto` 语义：`quality=auto`（或空 / `qn=0`）时匿名优先选 720P 单文件；已登录时会在单文件与 DASH 中取 `qn` 更高者，最高档可能因此触发合流。显式档位（如 `720`、`480`）则只按该档位选择播放计划，当该档位只有 DASH 时走合流。
+- `auto` 语义：`quality=auto`（或空 / `qn=0`）时匿名优先选 720P 单文件；已登录时会在单文件与 DASH 中取 `qn` 更高者，最高档可能因此触发合流 / 实时混流。显式档位（如 `720`、`480`）则只按该档位选择播放计划，当该档位只有 DASH 时走实时混流。
 
-顶层新增字段（v1.4）：
+顶层新增字段（v1.4 起，`live` 为 v1.5）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `merged` | bool | 当前 `urls` 是否指向本地合流成片（`/api/merged/<id>.mp4`） |
-| `merge` | `MergeProgress?` | 仅合流任务尚未完成/失败时出现；已完成或非合流播放时省略 |
+| `merge` | `MergeProgress?` | 仅合流 / 实时混流任务尚未完成或失败时出现；已完成或非合流播放时省略 |
+| `live` | `LiveStreamInfo?` | v1.5：DASH 实时混流（MSE fMP4）播放信息，仅实时任务活跃且能构造 MSE MIME 时出现；命中缓存、等待封装完成或单文件播放时省略 |
+
+`LiveStreamInfo`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | string | 合流缓存键（与 `/api/merge/{id}`、`/api/live/{id}.mp4`、`/api/merged/{id}.mp4` 相同） |
+| `url` | string | 实时 fMP4 流地址 `http://127.0.0.1:{port}/api/live/{id}.mp4`（chunked，持续增长） |
+| `mime` | string | MSE `SourceBuffer` MIME，如 `video/mp4; codecs="avc1.64001F,mp4a.40.2"`（由 DASH 音视频流 codecs 拼出，前端先以 `MediaSource.isTypeSupported(mime)` 判断） |
+| `duration` | f64 | 视频时长（秒），用于 `MediaSource.duration`，未元数据前即可显示完整时长与拖动范围 |
+| `quality` / `quality_label` | u32 / string | 实际播出的清晰度编号与展示名 |
 
 `MergeProgress`：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `id` | string | 合流缓存键（即后述 `/api/merge/{id}` 与 `/api/merged/{id}.mp4` 中的 ID，仅含字母数字与 `-_.`） |
-| `status` | string | `preparing` 解析/排队 / `downloading` 下载音视频流 / `merging` ffmpeg 合流中 / `done` 已完成 / `error` 失败 |
-| `phase` | string | 中文阶段说明（如「准备合流…」「下载视频流…」「下载音频流…」「合成 MP4 中…」） |
-| `progress` | f64 | 0.0–1.0 总进度（下载阶段按视频流与音频流字节映射，合流阶段约 0.96+） |
+| `status` | string | `preparing` 准备 / `streaming` 实时混流传输中（ffmpeg 边下边混输出 fMP4） / `downloading` 兼容旧状态（下载音视频流） / `merging` ffmpeg 封装 faststart 成片中 / `done` 已完成 / `error` 失败 |
+| `phase` | string | 中文阶段说明（如「准备实时混流任务…」「实时混流传输中…」「封装本地缓存成片…」） |
+| `progress` | f64 | 0.0–1.0 总进度（实时传输阶段按已写入字节 / 估算总字节映射到 0.01–0.94，封装缓存阶段约 0.95+） |
 | `error` | string | 失败原因（仅 `error` 时有） |
 | `quality` / `quality_label` | u32 / string | 合流成片对应的清晰度编号与展示名（如 480 →「清晰 480P」） |
-| `downloaded` / `total` | u64 | 已下载字节 / 预计总字节（下载阶段有效） |
-| `speed` | u64 | 实时下载速度（字节/秒） |
+| `downloaded` / `total` | u64 | 已写入 / 预计总字节（实时传输阶段有效；预计值优先取 DASH 音视频流大小之和，缺失时用 `total_hint` 即单文件估计大小兜底） |
+| `speed` | u64 | 实时传输速度（字节/秒） |
 
 解析顺序：
 
@@ -377,13 +394,14 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 ---
 
-### 2.10 合流播放：`GET /api/merge/{id}` 与 `GET /api/merged/{name}`
+### 2.10 实时混流与合流缓存：`GET /api/live/{name}`、`GET /api/merge/{id}` 与 `GET /api/merged/{name}`
 
 由 `src/merge.rs` 的 `MergeManager` 管理，与下载队列相互独立：不写 `downloads.json`，不产生「下载管理」记录，只服务于放映厅播放。
 
-- **任务生命周期**：`/api/play?merge=1` 选中 DASH 计划时调用 `MergeManager::get_or_start`，以缓存键 `<bvid>-<cid>-<qn>-<md5(codecs/size/bandwidth/audio/duration) 前 10 位>` 去重（只允许字母数字与 `-_.`）。同一缓存的并发请求共享同一个后台任务；已完成的缓存直接复用。后台任务在 `<data_dir>/merge/` 中写入 `.video.part` / `.audio.part`，用与下载相同的 `fetch_stream`（Range 续传、备用 CDN 回退）拉取音视频流，再调用 `run_ffmpeg_merge`（先 `-c copy -movflags +faststart`，失败回退 `-c:v copy -c:a aac`）合流为 `<id>.mp4`。启动时清理遗留的 `.part` 文件；缓存总大小默认上限 2 GiB（`BILISTAGE_MERGE_CACHE_MB`，单位 MiB），超出时按修改时间从最旧的成片开始淘汰（不删除进行中的任务文件）。
-- **`GET /api/merge/{id}`**：返回 `MergeProgress`（结构见 2.4）；前端在收到 `PlayInfo.merge` 后约每 600ms 轮询一次，完成后再请求 `/api/play?...&merge=1` 拿到本地成片地址。未知或非法 `id` 返回 404。
-- **`GET /api/merged/{name}`**：`name` 为 `<id>.mp4`（必须以 `.mp4` 结尾且通过安全字符校验，防止路径穿越）。返回本地成片文件，支持单段 `Range: bytes=start-end`（含 `bytes=start-` 开区间与越界截断），正常返回 `206 Partial Content`、`Content-Range: bytes start-end/total`、`Content-Length`、`Accept-Ranges: bytes`、`Content-Type: video/mp4`、`Cache-Control: no-store`；不带 `Range` 返回 `200`；`Range` 不可满足返回 `416` 并带 `Content-Range: bytes */total`。文件不存在返回 404。`<video>` 通过该接口拖动进度时由浏览器按需发起分段 Range 请求。
+- **任务生命周期（v1.5 实时混流）**：`/api/play?merge=1` 选中 DASH 计划时调用 `MergeManager::get_or_start_live`，以缓存键 `<bvid>-<cid>-<qn>-<md5(codecs/size/bandwidth/audio/duration) 前 10 位>` 去重（只允许字母数字与 `-_.`）。成片 `<id>.mp4` 已存在直接返回 `done`；进行中（`preparing` / `streaming` / `downloading` / `merging`）复用同一任务；否则创建 `<id>.live.part` 并在后台启动 ffmpeg：`-i <视频流代理> -i <音频流代理> -map 0:v:0 -map 1:a:0 -c copy -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 pipe:1`，stdout 64KB 分块追加写入 `<id>.live.part`，stderr 收集末尾 2400 字符用于报错。每 150ms 更新进度（`status=streaming`，`progress = written / est * 0.94` 限制在 0.01–0.94，`est` 优先视频流+音频流 `size`，否则用 `total_hint`）。ffmpeg 退出成功后进入 `merging`，用 ffmpeg `-c copy -movflags +faststart -f mp4` 把 `live.part` remux 为 `<id>.final.part` 再 rename 为 `<id>.mp4`，`done` 后清理过期缓存；`live.part` 成功后延迟 45 秒删除，失败立即删除并置 `error`。启动时清理遗留 `*.part`（含 `*.live.part`）；缓存总大小默认上限 2 GiB（`BILISTAGE_MERGE_CACHE_MB`，单位 MiB），超出时按修改时间从最旧的成片开始淘汰（不删除进行中的任务文件）。
+- **`GET /api/live/{name}`**：`name` 为 `<id>.mp4`（必须 `.mp4` 结尾且通过安全字符校验）。打开 `<data_dir>/merge/<id>.live.part`，以 `Body::from_stream(live_stream(...))` 流出：用 `tokio::fs::File` 读取，读到 EOF 且任务状态仍为 `preparing` / `streaming` / `downloading` 时每 30ms 轮询继续读取（尾随增长文件），状态为 `merging` / `done` / 未知时结束响应，任务 `error` 时向客户端返回流错误。响应头 `Content-Type: video/mp4`、`Accept-Ranges: none`、`Cache-Control: no-store`，chunked 无 `Content-Length`。缓冲不存在返回 404（`实时混流缓冲不存在或已转为本地缓存`）。前端用 MSE 将该响应逐块 append 到单 `SourceBuffer`（fMP4 自带 `moov` 与分段索引），因此可边下边播、可拖动并提前显示时长；不支持 MSE 时前端改为轮询 `/api/merge/{id}` 等待封装完成。
+- **`GET /api/merge/{id}`**：返回 `MergeProgress`（结构见 2.4）；前端在收到 `PlayInfo.merge` 且需要等待封装时约每 600ms 轮询一次，完成后重新请求 `/api/play?...&merge=1` 拿到本地成片地址。未知或非法 `id` 返回 404。
+- **`GET /api/merged/{name}`**：`name` 为 `<id>.mp4`（必须以 `.mp4` 结尾且通过安全字符校验，防止路径穿越）。返回封装后的本地成片文件，支持单段 `Range: bytes=start-end`（含 `bytes=start-` 开区间与越界截断），正常返回 `206 Partial Content`、`Content-Range: bytes start-end/total`、`Content-Length`、`Accept-Ranges: bytes`、`Content-Type: video/mp4`、`Cache-Control: no-store`；不带 `Range` 返回 `200`；`Range` 不可满足返回 `416` 并带 `Content-Range: bytes */total`。文件不存在返回 404。`<video>` 通过该接口拖动进度时由浏览器按需发起分段 Range 请求。
 
 ---
 

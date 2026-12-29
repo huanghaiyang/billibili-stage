@@ -1089,6 +1089,7 @@ fn build_playinfo(bvid: &str, cid: u64, data: &Value, logged_in: bool) -> PlayIn
         support_tags: Vec::new(),
         merged: false,
         merge: None,
+        live: None,
     }
 }
 

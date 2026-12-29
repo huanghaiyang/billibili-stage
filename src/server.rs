@@ -81,6 +81,7 @@ fn router(backend: Arc<Backend>) -> Router {
         .route("/api/media", get(api_media))
         .route("/api/merge/{id}", get(api_merge_status))
         .route("/api/merged/{name}", get(api_merged))
+        .route("/api/live/{name}", get(api_live))
         .route("/api/downloads", get(api_downloads).post(api_downloads_start))
         .route("/api/downloads/cancel", post(api_download_cancel))
         .route("/api/downloads/retry", post(api_download_retry))
@@ -677,6 +678,40 @@ async fn api_merged(
         builder = builder.header(CONTENT_RANGE, format!("bytes {s}-{e}/{len}"));
     }
     builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// 提供 DASH 实时混流中的 fMP4 流：`GET /api/live/<id>.mp4`，chunked 边下边播（前端用 MSE 追加播放）。
+/// ffmpeg 仍在输出时持续跟随文件增长；任务进入封装/完成阶段后自然结束；任务失败时中断连接。
+async fn api_live(
+    State(b): State<Arc<Backend>>,
+    Path(name): Path<String>,
+) -> Response {
+    let id = name.strip_suffix(".mp4").unwrap_or(&name);
+    let Some(path) = b.merge.live_path(id) else {
+        return AppError {
+            status: StatusCode::NOT_FOUND,
+            message: "实时混流缓冲不存在或已转为本地缓存".into(),
+        }
+        .into_response();
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return AppError {
+                status: StatusCode::NOT_FOUND,
+                message: "无法读取实时混流缓冲".into(),
+            }
+            .into_response();
+        }
+    };
+    let stream = crate::merge::live_stream(file, b.merge.clone(), id.to_string());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "video/mp4")
+        .header(ACCEPT_RANGES, "none")
+        .header(CACHE_CONTROL, "no-store")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

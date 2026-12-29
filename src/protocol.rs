@@ -630,6 +630,30 @@ pub struct PlayInfo {
     /// 合流尚未完成时的进度信息；完成后为 `None`，此时 `urls` 已是可播放的本地地址。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<MergeProgress>,
+    /// DASH 实时混流播放信息：`urls` 为空且 `live` 存在时，前端用 MSE 边下边播 `/api/live/<id>.mp4`，
+    /// 等待后台封装缓存完成后再次打开会自动命中 `/api/merged/<id>.mp4`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveStreamInfo>,
+}
+
+/// DASH 实时混流（MSE fMP4）播放信息：`/api/play?merge=1` 选中 DASH 档位且成片尚未缓存完成时下发。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LiveStreamInfo {
+    /// 合流缓存 id（与 `/api/merge/<id>`、`/api/merged/<id>.mp4` 相同）。
+    pub id: String,
+    /// 实时 fMP4 流地址（`/api/live/<id>.mp4`，chunked，随 ffmpeg 输出持续增长）。
+    pub url: String,
+    /// MSE `SourceBuffer` 的 MIME 串（如 `video/mp4; codecs="avc1.64001f,mp4a.40.2"`）。
+    #[serde(default)]
+    pub mime: String,
+    /// 视频时长（秒），用于设置 MSE 的 `MediaSource.duration`，让播放条提前显示完整时长并可拖动。
+    #[serde(default)]
+    pub duration: f64,
+    /// 实际播放清晰度 qn。
+    #[serde(default)]
+    pub quality: u32,
+    #[serde(default)]
+    pub quality_label: String,
 }
 
 /// 后台合流播放任务的状态快照：`/api/play?merge=1` 进行中时下发给前端轮询，`/api/merge/<id>` 也返回它。
@@ -637,9 +661,9 @@ pub struct PlayInfo {
 pub struct MergeProgress {
     /// 合流缓存 id（同时是 `/api/merged/<id>` 的文件名）。
     pub id: String,
-    /// preparing / downloading / merging / done / error
+    /// preparing / streaming / merging / done / error
     pub status: String,
-    /// 中文阶段描述（如「正在下载视频流…」「音视频合流中…」）。
+    /// 中文阶段描述（如「实时混流传输中…」「封装本地缓存成片…」）。
     pub phase: String,
     /// 0.0 – 1.0
     pub progress: f64,

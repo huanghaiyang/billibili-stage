@@ -1,28 +1,37 @@
-//! 合流播放缓存：为仅提供 DASH 分离音视频流的高清档位（480P 及以上、1080P60、4K、HDR 等）
-//! 在后台下载音视频流并用 ffmpeg 合流为本地 MP4，随后由 `/api/merged/<id>` 以 Range 方式交给放映厅播放。
+//! DASH 实时混流播放与缓存：为仅提供 DASH 分离音视频流的高清档位（480P 及以上、1080P60、4K、HDR 等）
+//! 在后台用 ffmpeg 边下边混为 fragmented MP4（fMP4），同时写入 `<data_dir>/merge/<id>.live.part`：
 //!
-//! - 同一 `id`（bvid + cid + qn + 流特征哈希）同时只跑一个任务，重复请求复用同一任务并读取进度；
-//! - 已完成的成片缓存在 `<data_dir>/merge/<id>.mp4`，下次直接命中；缓存总量超过上限（默认 2 GiB，
-//!   可用 `BILISTAGE_MERGE_CACHE_MB` 调整）时按最后修改时间淘汰最旧成片；
+//! - 前端通过 `GET /api/live/<id>.mp4` 边下边取 fMP4，经 MSE（Media Source Extensions）秒开播放并支持拖动；
+//! - ffmpeg 读完后把完整 fMP4 不重新编码地 remux 为带 faststart 的 `<data_dir>/merge/<id>.mp4` 作为缓存，
+//!   之后再次打开直接命中 `/api/merged/<id>.mp4`（原生 `<video>` + Range 拖动、秒开）；
+//! - 同一 `id`（bvid + cid + qn + 流特征哈希）同时只跑一个任务，重复请求复用同一任务；
+//! - 不支持 MSE 的编码（如部分 HEVC/HDR 档位）时，前端仍沿用旧链路轮询 `/api/merge/<id>` 等缓存完成；
+//! - 缓存总量超过上限（默认 2 GiB，可用 `BILISTAGE_MERGE_CACHE_MB` 调整）时按最后修改时间淘汰最旧成片；
 //! - 启动时清理上次异常退出遗留的 `*.part` / `*.merge.mp4` 中间文件，已完成的成片保留。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use futures_util::StreamExt;
+use bytes::Bytes;
+use futures_util::stream::{self, Stream};
 use md5::{Digest, Md5};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command as TokioCommand;
 
 use crate::backend::Backend;
 use crate::bili::DownloadStream;
-use crate::download::run_ffmpeg_merge;
 use crate::protocol::MergeProgress;
 
 /// 合流缓存默认上限：2 GiB。
 pub const DEFAULT_CACHE_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// ffmpeg 实时混流输出 fMP4 的封装参数：每个关键帧切分 fragment，空 moov 放在开头，便于 MSE 边收边播。
+const LIVE_FMP4_FLAGS: &str = "frag_keyframe+empty_moov+default_base_moof";
 
 /// 读取合流缓存上限（字节）：环境变量 `BILISTAGE_MERGE_CACHE_MB` 可覆盖（单位 MiB）。
 pub fn merge_cache_limit_bytes() -> u64 {
@@ -70,8 +79,23 @@ pub fn merge_cache_key(
     format!("{bv}-{cid}-{qn}-{}", &digest[..10])
 }
 
+/// 由 DASH 视频/音频编码拼出 MSE `SourceBuffer` 的 MIME 串（RFC 6381）。
+/// 例如 `video/mp4; codecs="avc1.64001f,mp4a.40.2"`；视频编码缺失时返回空串（前端回退旧链路）。
+pub fn mse_mime_for(video_codecs: &str, audio_codecs: &str) -> String {
+    let v = video_codecs.trim().trim_matches('"');
+    let a = audio_codecs.trim().trim_matches('"');
+    if v.is_empty() {
+        return String::new();
+    }
+    if a.is_empty() {
+        format!("video/mp4; codecs=\"{v}\"")
+    } else {
+        format!("video/mp4; codecs=\"{v},{a}\"")
+    }
+}
+
 fn is_active_status(status: &str) -> bool {
-    matches!(status, "preparing" | "downloading" | "merging")
+    matches!(status, "preparing" | "streaming" | "downloading" | "merging")
 }
 
 /// 合流播放缓存管理器（挂在 `Backend` 上，全局共享）。
@@ -111,6 +135,15 @@ impl MergeManager {
         if path.is_file() { Some(path) } else { None }
     }
 
+    /// 实时混流 fMP4 文件路径（存在时才返回）。
+    pub fn live_path(&self, id: &str) -> Option<PathBuf> {
+        if !is_safe_merge_id(id) {
+            return None;
+        }
+        let path = self.dir.join(format!("{id}.live.part"));
+        if path.is_file() { Some(path) } else { None }
+    }
+
     /// 查询合流任务状态；成片已存在（含上次启动前合流完成）时直接返回 done。
     pub fn status(&self, id: &str) -> Option<MergeProgress> {
         if !is_safe_merge_id(id) {
@@ -147,13 +180,17 @@ impl MergeManager {
         in_mem
     }
 
-    /// 获取或启动合流任务：成片已缓存直接返回 done；进行中复用同一任务；失败后再次请求会从 `.part` 续传重试。
-    pub fn get_or_start(
+    /// 获取或启动实时混流任务：成片已缓存直接返回 done；流式/封装中复用同一任务；
+    /// 失败后再次请求会重新启动 ffmpeg 实时混流。
+    ///
+    /// `video` / `audio` 的 `urls` 应为本地 `/api/media` 代理地址（ffmpeg 只读取第一个）。
+    pub fn get_or_start_live(
         self: &Arc<Self>,
         backend: &Arc<Backend>,
         id: String,
         quality: u32,
         quality_label: String,
+        total_hint: u64,
         video: DownloadStream,
         audio: DownloadStream,
     ) -> MergeProgress {
@@ -182,37 +219,42 @@ impl MergeManager {
                     return existing.clone();
                 }
             }
+            let est = video.size.saturating_add(audio.size);
             let initial = MergeProgress {
                 id: id.clone(),
                 status: "preparing".into(),
-                phase: "准备合流视频流…".into(),
+                phase: "准备实时混流…".into(),
                 progress: 0.01,
                 error: String::new(),
                 quality,
                 quality_label,
                 downloaded: 0,
-                total: video.size.saturating_add(audio.size),
+                total: if est > 0 { est } else { total_hint },
                 speed: 0,
             };
+            // 立即创建空的 live 文件：前端拿到 live 地址后并行发起 /api/live 请求即可打开等待写入
+            let _ = File::create(self.dir.join(format!("{id}.live.part")));
             jobs.insert(id.clone(), initial.clone());
             initial
         };
 
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(run_job(
+                handle.spawn(run_live_job(
                     backend.clone(),
                     self.clone(),
                     id,
+                    total_hint,
                     video,
                     audio,
                 ));
             }
             Err(_) => {
+                let _ = std::fs::remove_file(self.dir.join(format!("{id}.live.part")));
                 self.update(&id, |p| {
                     p.status = "error".into();
                     p.phase = "合流失败".into();
-                    p.error = "当前没有可用的异步运行时，无法启动合流任务".into();
+                    p.error = "当前没有可用的异步运行时，无法启动实时混流任务".into();
                 });
             }
         }
@@ -269,6 +311,50 @@ impl MergeManager {
     }
 }
 
+/// 把正在增长的 live fMP4 文件包装成 HTTP 响应流：读到 EOF 时若任务仍在实时流式阶段则轮询等待新数据；
+/// 任务进入封装/完成阶段后自然结束；任务失败则向客户端抛错触发前端回退。
+pub fn live_stream(
+    file: tokio::fs::File,
+    mgr: Arc<MergeManager>,
+    id: String,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    stream::unfold((file, mgr, id, false), |(mut file, mgr, id, done)| async move {
+        if done {
+            return None;
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => match mgr.status(&id) {
+                    Some(st) if st.status == "preparing" || st.status == "streaming" || st.status == "downloading" => {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        continue;
+                    }
+                    Some(st) if st.status == "error" => {
+                        let msg = if st.error.is_empty() {
+                            "实时混流失败".to_string()
+                        } else {
+                            st.error
+                        };
+                        return Some((
+                            Err(std::io::Error::other(msg)),
+                            (file, mgr, id, true),
+                        ));
+                    }
+                    _ => return None,
+                },
+                Ok(n) => {
+                    return Some((
+                        Ok(Bytes::copy_from_slice(&buf[..n])),
+                        (file, mgr, id, false),
+                    ));
+                }
+                Err(e) => return Some((Err(e), (file, mgr, id, true))),
+            }
+        }
+    })
+}
+
 /// 清理上次异常退出遗留的中间文件；已完成的 `.mp4` 成片保留作为缓存。
 fn cleanup_parts(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -281,16 +367,16 @@ fn cleanup_parts(dir: &Path) {
     }
 }
 
-async fn run_job(
+async fn run_live_job(
     backend: Arc<Backend>,
     mgr: Arc<MergeManager>,
     id: String,
+    total_hint: u64,
     video: DownloadStream,
     audio: DownloadStream,
 ) {
-    match run_job_inner(&backend, &mgr, &id, &video, &audio).await {
-        Ok(final_path) => {
-            let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    match run_live_inner(&backend, &mgr, &id, total_hint, &video, &audio).await {
+        Ok(size) => {
             mgr.update(&id, |p| {
                 p.status = "done".into();
                 p.phase = "合流完成".into();
@@ -301,8 +387,17 @@ async fn run_job(
                 p.speed = 0;
             });
             mgr.prune_cache(&id, merge_cache_limit_bytes());
+            // 成片已缓存；live fMP4 仍保留一小段时间，供正在播放/重连中的 MSE 客户端继续从头回放
+            let live_path = mgr.dir().join(format!("{id}.live.part"));
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(45)).await;
+                    let _ = tokio::fs::remove_file(live_path).await;
+                });
+            }
         }
         Err(msg) => {
+            let _ = std::fs::remove_file(mgr.dir().join(format!("{id}.live.part")));
             mgr.update(&id, |p| {
                 p.status = "error".into();
                 p.phase = "合流失败".into();
@@ -313,216 +408,230 @@ async fn run_job(
     }
 }
 
-async fn run_job_inner(
+async fn run_live_inner(
     backend: &Arc<Backend>,
     mgr: &Arc<MergeManager>,
     id: &str,
+    total_hint: u64,
     video: &DownloadStream,
     audio: &DownloadStream,
-) -> Result<PathBuf, String> {
+) -> Result<u64, String> {
     let ffmpeg = backend
         .ffmpeg_path()
-        .ok_or_else(|| "未检测到 ffmpeg，无法合流播放该清晰度".to_string())?;
+        .ok_or_else(|| "未检测到 ffmpeg，无法实时混流播放该清晰度".to_string())?;
     let dir = mgr.dir();
-    let vpart = dir.join(format!("{id}.video.part"));
-    let apart = dir.join(format!("{id}.audio.part"));
-    let merge_out = dir.join(format!("{id}.merge.mp4"));
+    let live_part = dir.join(format!("{id}.live.part"));
+    let final_tmp = dir.join(format!("{id}.final.part"));
     let final_path = dir.join(format!("{id}.mp4"));
+    let video_url = video
+        .urls
+        .first()
+        .ok_or_else(|| "实时混流缺少视频流地址".to_string())?;
+    let audio_url = audio
+        .urls
+        .first()
+        .ok_or_else(|| "实时混流缺少音频流地址".to_string())?;
+    let stream_est = video.size.saturating_add(audio.size);
+    let est_size = if stream_est > 0 {
+        stream_est
+    } else {
+        total_hint
+    };
+
+    let mut cmd = TokioCommand::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+        .arg(video_url)
+        .arg("-i")
+        .arg(audio_url)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c",
+            "copy",
+            "-movflags",
+            LIVE_FMP4_FLAGS,
+            "-f",
+            "mp4",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 ffmpeg 实时混流：{e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 ffmpeg 输出".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法读取 ffmpeg 日志".to_string())?;
+
+    // 后台收集 ffmpeg stderr（只保留末尾一段，用于失败原因提示）
+    let stderr_task = tokio::spawn(async move {
+        let mut text = String::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if text.len() > 2400 {
+                        let mut cut = text.len() - 2400;
+                        while cut < text.len() && !text.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        text.drain(..cut);
+                    }
+                }
+            }
+        }
+        text
+    });
 
     mgr.update(id, |p| {
-        p.status = "preparing".into();
-        p.phase = "准备合流视频流…".into();
-        p.progress = 0.02;
+        p.status = "streaming".into();
+        p.phase = "实时混流缓冲中…".into();
+        p.progress = 0.01;
+        p.error.clear();
+        p.speed = 0;
     });
-    fetch_stream(backend, mgr, id, &video.urls, &vpart, "下载视频流…", 0.0, 0.78).await?;
-    fetch_stream(backend, mgr, id, &audio.urls, &apart, "下载音频流…", 0.78, 0.14).await?;
+
+    let mut file = File::create(&live_part).map_err(|e| format!("无法创建实时混流缓冲文件：{e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    let mut last_update = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut last_bytes: u64 = 0;
+    let mut speed: u64 = 0;
+    loop {
+        let n = match stdout.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = file.flush();
+                return Err(format!("读取 ffmpeg 实时混流输出失败：{e}"));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = file.write_all(&buf[..n]) {
+            let _ = child.kill().await;
+            return Err(format!("写入实时混流缓冲文件失败：{e}"));
+        }
+        written += n as u64;
+        if last_update.elapsed() >= Duration::from_millis(150) || written == n as u64 {
+            let _ = file.flush();
+            let tick_ms = last_tick.elapsed().as_millis();
+            if tick_ms >= 120 {
+                speed = (((written.saturating_sub(last_bytes)) as f64) * 1000.0 / tick_ms as f64) as u64;
+                last_tick = Instant::now();
+                last_bytes = written;
+            }
+            let progress = if est_size > 0 {
+                ((written as f64 / est_size as f64) * 0.94).clamp(0.01, 0.94)
+            } else {
+                0.1
+            };
+            mgr.update(id, |p| {
+                p.status = "streaming".into();
+                p.phase = "实时混流传输中…".into();
+                p.progress = progress;
+                p.downloaded = written;
+                if est_size > 0 {
+                    p.total = est_size;
+                }
+                p.speed = speed;
+            });
+            last_update = Instant::now();
+        }
+    }
+    let _ = file.flush();
+    drop(file);
+    mgr.update(id, |p| p.speed = 0);
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("等待 ffmpeg 退出失败：{e}"))?;
+    let err_text = stderr_task.await.unwrap_or_default();
+    if !status.success() || written == 0 {
+        let detail = err_text.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "ffmpeg 实时混流失败（退出码 {}）",
+                status.code().unwrap_or(-1)
+            )
+        } else {
+            format!("ffmpeg 实时混流失败：{detail}")
+        });
+    }
 
     mgr.update(id, |p| {
         p.status = "merging".into();
-        p.phase = "音视频合流中…".into();
-        p.progress = 0.94;
-        p.speed = 0;
+        p.phase = "封装本地缓存成片…".into();
+        p.progress = 0.96;
+        p.downloaded = written;
     });
     let ff = ffmpeg.clone();
-    let vv = vpart.clone();
-    let aa = apart.clone();
-    let oo = merge_out.clone();
-    let merged = tokio::task::spawn_blocking(move || run_ffmpeg_merge(&ff, &vv, &aa, &oo))
+    let lp = live_part.clone();
+    let tmp = final_tmp.clone();
+    let finalized = tokio::task::spawn_blocking(move || finalize_fmp4(&ff, &lp, &tmp))
         .await
-        .map_err(|e| format!("合流线程异常：{e}"))?;
-    if let Err(msg) = merged {
-        let _ = std::fs::remove_file(&merge_out);
+        .map_err(|e| format!("封装缓存线程异常：{e}"))?;
+    if let Err(msg) = finalized {
+        let _ = std::fs::remove_file(&final_tmp);
         return Err(msg);
     }
     let _ = std::fs::remove_file(&final_path);
-    if let Err(e) = std::fs::rename(&merge_out, &final_path) {
-        let _ = std::fs::remove_file(&merge_out);
+    if let Err(e) = std::fs::rename(&final_tmp, &final_path) {
+        let _ = std::fs::remove_file(&final_tmp);
         return Err(format!("保存合流成片失败：{e}"));
     }
-    let _ = std::fs::remove_file(&vpart);
-    let _ = std::fs::remove_file(&apart);
-    Ok(final_path)
+    let size = std::fs::metadata(&final_path)
+        .map(|m| m.len())
+        .unwrap_or(written);
+    Ok(size)
 }
 
-/// 下载单个媒体流到 `part`（支持 `.part` 断点续传与备用 CDN 自动切换），持续更新 `mgr` 中的进度。
-async fn fetch_stream(
-    backend: &Arc<Backend>,
-    mgr: &Arc<MergeManager>,
-    id: &str,
-    urls: &[String],
-    part: &Path,
-    phase: &str,
-    base_progress: f64,
-    span: f64,
-) -> Result<(u64, u64), String> {
-    if urls.is_empty() {
-        return Err(format!("{phase}没有可用的媒体地址"));
+/// 把完整的 fMP4 不重新编码地 remux 为带 faststart 的普通 MP4，供 `/api/merged` 原生播放与 Range 拖动。
+fn finalize_fmp4(ffmpeg: &Path, input: &Path, output: &Path) -> Result<(), String> {
+    let out = StdCommand::new(ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("无法启动 ffmpeg 封装缓存：{e}"))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            "封装缓存成片失败".into()
+        } else {
+            format!("封装缓存成片失败：{detail}")
+        });
     }
-    let mut last_err = String::new();
-    'urls: for url in urls {
-        let mut restart = false;
-        loop {
-            let offset = if restart {
-                0
-            } else {
-                std::fs::metadata(part).map(|m| m.len()).unwrap_or(0)
-            };
-            let mut req = backend.bili.media_get(url).await;
-            if offset > 0 {
-                req = req.header("Range", format!("bytes={offset}-"));
-            }
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = format!("请求失败：{e}");
-                    break;
-                }
-            };
-            let status = resp.status();
-            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 && !restart {
-                let _ = std::fs::remove_file(part);
-                restart = true;
-                continue;
-            }
-            if !status.is_success() {
-                last_err = format!("CDN 返回 HTTP {}", status.as_u16());
-                break;
-            }
-            if offset > 0 && status != reqwest::StatusCode::PARTIAL_CONTENT {
-                // CDN 忽略 Range 返回 200：丢弃已下载片段，从头写入
-                let _ = std::fs::remove_file(part);
-                restart = true;
-                continue;
-            }
-            let mut total = 0u64;
-            if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                if let Some(cr) = resp
-                    .headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    if let Some(t) = cr.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok()) {
-                        total = t;
-                    }
-                }
-                if total == 0 {
-                    if let Some(cl) = resp.content_length() {
-                        total = offset + cl;
-                    }
-                }
-            } else if let Some(cl) = resp.content_length() {
-                total = cl;
-            }
-            let mut file = if offset > 0 {
-                match OpenOptions::new().append(true).open(part) {
-                    Ok(f) => f,
-                    Err(e) => return Err(format!("无法打开合流临时文件：{e}")),
-                }
-            } else {
-                match File::create(part) {
-                    Ok(f) => f,
-                    Err(e) => return Err(format!("无法创建合流临时文件：{e}")),
-                }
-            };
-            let mut done = offset;
-            let mut stream = resp.bytes_stream();
-            let mut tick = Instant::now();
-            let mut tick_bytes = done;
-            let mut chunk_failed = false;
-            let progress_of = |done: u64| -> f64 {
-                if total > 0 {
-                    (base_progress + span * (done as f64 / total as f64).clamp(0.0, 1.0)).min(0.93)
-                } else {
-                    base_progress
-                }
-            };
-            mgr.update(id, |p| {
-                p.status = "downloading".into();
-                p.phase = phase.to_string();
-                p.progress = progress_of(done);
-                p.downloaded = done;
-                if total > 0 {
-                    p.total = total;
-                }
-            });
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        if let Err(e) = file.write_all(&chunk) {
-                            return Err(format!("写入合流缓存失败：{e}"));
-                        }
-                        done += chunk.len() as u64;
-                        if tick.elapsed() >= Duration::from_millis(300) {
-                            let ms = tick.elapsed().as_millis().max(1) as f64;
-                            let speed =
-                                (((done.saturating_sub(tick_bytes)) as f64) * 1000.0 / ms) as u64;
-                            tick = Instant::now();
-                            tick_bytes = done;
-                            let _ = file.flush();
-                            mgr.update(id, |p| {
-                                p.status = "downloading".into();
-                                p.phase = phase.to_string();
-                                p.progress = progress_of(done);
-                                p.downloaded = done;
-                                if total > 0 {
-                                    p.total = total;
-                                }
-                                p.speed = speed;
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        last_err = format!("下载中断：{e}");
-                        chunk_failed = true;
-                        break;
-                    }
-                }
-            }
-            let _ = file.flush();
-            drop(file);
-            if chunk_failed {
-                // 换下一个 CDN 备用地址，从已写入的 .part 处续传
-                if restart {
-                    break;
-                }
-                continue 'urls;
-            }
-            mgr.update(id, |p| {
-                p.progress = (base_progress + span).min(0.93);
-                p.downloaded = done;
-                if total > 0 {
-                    p.total = total;
-                }
-                p.speed = 0;
-            });
-            return Ok((done, total));
-        }
-    }
-    Err(if last_err.is_empty() {
-        "合流媒体下载失败：所有 CDN 地址均不可用".into()
-    } else {
-        last_err
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -534,7 +643,11 @@ mod tests {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("bili-stage-merge-{name}-{nanos}"));
+        // 临时目录放在项目 .runtime/tmp 下，不向系统盘写临时文件
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".runtime")
+            .join("tmp")
+            .join(format!("bili-stage-merge-{name}-{nanos}"));
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -571,6 +684,19 @@ mod tests {
     }
 
     #[test]
+    fn mse_mime_builds_codec_list() {
+        assert_eq!(
+            mse_mime_for("avc1.64001f", "mp4a.40.2"),
+            "video/mp4; codecs=\"avc1.64001f,mp4a.40.2\""
+        );
+        assert_eq!(
+            mse_mime_for("hev1.1.6.L120.90", ""),
+            "video/mp4; codecs=\"hev1.1.6.L120.90\""
+        );
+        assert_eq!(mse_mime_for("", "mp4a.40.2"), "");
+    }
+
+    #[test]
     fn manager_reuses_done_cache_and_rejects_bad_ids() {
         let dir = tmp_dir("cache");
         let mgr = MergeManager::new(&dir);
@@ -593,6 +719,7 @@ mod tests {
         assert!(mgr2.final_path("../secret").is_none());
         assert!(mgr2.status("..").is_none());
         assert!(mgr2.final_path("nested/file").is_none());
+        assert!(mgr2.live_path("../secret").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -603,28 +730,30 @@ mod tests {
         std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
         std::fs::write(&keep, b"done").unwrap();
         std::fs::write(dir.join("merge").join("x.video.part"), b"part").unwrap();
-        std::fs::write(dir.join("merge").join("x.audio.part"), b"part").unwrap();
+        std::fs::write(dir.join("merge").join("x.live.part"), b"part").unwrap();
         std::fs::write(dir.join("merge").join("x.merge.mp4"), b"part").unwrap();
         let mgr = MergeManager::new(&dir);
         assert!(mgr.dir().join("x.video.part").exists() == false);
-        assert!(mgr.dir().join("x.audio.part").exists() == false);
+        assert!(mgr.dir().join("x.live.part").exists() == false);
         assert!(mgr.dir().join("x.merge.mp4").exists() == false);
         assert!(keep.exists(), "completed cache must be kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn manager_starts_job_only_for_active_states() {
+    fn manager_reports_streaming_status_and_live_path() {
         let dir = tmp_dir("state");
         let mgr = MergeManager::new(&dir);
         let id = "BV1x-1-32-0123456789";
+        std::fs::write(mgr.dir().join(format!("{id}.live.part")), b"fmp4").unwrap();
+        assert!(mgr.live_path(id).is_some());
         // 模拟进行中的任务记录
         mgr.jobs_lock().insert(
             id.into(),
             MergeProgress {
                 id: id.into(),
-                status: "downloading".into(),
-                phase: "下载视频流…".into(),
+                status: "streaming".into(),
+                phase: "实时混流传输中…".into(),
                 progress: 0.4,
                 quality: 32,
                 quality_label: "清晰 480P".into(),
@@ -632,10 +761,91 @@ mod tests {
             },
         );
         let st = mgr.status(id).unwrap();
-        assert_eq!(st.status, "downloading");
+        assert_eq!(st.status, "streaming");
         assert_eq!(st.progress, 0.4);
+        assert!(is_active_status("streaming"));
         // 进行中任务没有成片，final_path 为空；status 原样返回进度
         assert!(mgr.final_path(id).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_stream_tails_growing_file_until_done() {
+        use futures_util::StreamExt;
+
+        let dir = tmp_dir("tail");
+        let mgr = Arc::new(MergeManager::new(&dir));
+        let id = "BV1tail-1-32-0123456789".to_string();
+        let live = mgr.dir().join(format!("{id}.live.part"));
+        let writer = live.clone();
+        std::fs::write(&live, b"").unwrap();
+        mgr.jobs_lock().insert(
+            id.clone(),
+            MergeProgress {
+                id: id.clone(),
+                status: "streaming".into(),
+                phase: "实时混流传输中…".into(),
+                progress: 0.2,
+                quality: 32,
+                quality_label: "清晰 480P".into(),
+                ..Default::default()
+            },
+        );
+
+        let producer = {
+            let mgr = mgr.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                let mut f = std::fs::OpenOptions::new().append(true).open(&writer).unwrap();
+                f.write_all(b"hello-").unwrap();
+                f.flush().unwrap();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                f.write_all(b"world").unwrap();
+                f.flush().unwrap();
+                drop(f);
+                mgr.jobs_lock().get_mut(&id).unwrap().status = "merging".into();
+            })
+        };
+
+        let file = tokio::fs::File::open(&live).await.unwrap();
+        let stream = live_stream(file, mgr.clone(), id.clone());
+        tokio::pin!(stream);
+        let mut got = Vec::new();
+        while let Some(item) = stream.next().await {
+            let chunk = item.expect("live stream should not error");
+            got.extend_from_slice(&chunk);
+        }
+        producer.await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), "hello-world");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_stream_surfaces_task_error() {
+        use futures_util::StreamExt;
+
+        let dir = tmp_dir("tailerr");
+        let mgr = Arc::new(MergeManager::new(&dir));
+        let id = "BV1err-1-32-0123456789".to_string();
+        let live = mgr.dir().join(format!("{id}.live.part"));
+        std::fs::write(&live, b"partial").unwrap();
+        mgr.jobs_lock().insert(
+            id.clone(),
+            MergeProgress {
+                id: id.clone(),
+                status: "error".into(),
+                phase: "合流失败".into(),
+                error: "模拟 ffmpeg 失败".into(),
+                ..Default::default()
+            },
+        );
+        let file = tokio::fs::File::open(&live).await.unwrap();
+        let stream = live_stream(file, mgr.clone(), id.clone());
+        tokio::pin!(stream);
+        let first = stream.next().await.expect("first item");
+        assert!(first.is_ok());
+        let second = stream.next().await.expect("second item");
+        assert!(second.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

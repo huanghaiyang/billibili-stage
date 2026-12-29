@@ -1678,7 +1678,7 @@ impl BiliApp {
                         // 关于
                         ui.column().w_fill().gap(8).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
                             ui.text("关于 BiliStage").text_size(16.5).font_bold();
-                            about_row(ui, "版本", "v1.4.0 · BiliStage 哔哩星幕");
+                            about_row(ui, "版本", "v1.5.0 · BiliStage 哔哩星幕");
                             about_row(
                                 ui,
                                 "技术栈",
@@ -1688,6 +1688,11 @@ impl BiliApp {
                                 ui,
                                 "混合架构",
                                 "CPUI 负责侧栏、顶栏、列表、设置与播放条；WebView2 子窗口只承载 Three.js 3D 舞台，按舞台区域实时对齐。",
+                            );
+                            about_row(
+                                ui,
+                                "实时混流",
+                                "DASH 高清档位由 ffmpeg 边下边混为 fMP4，经 MSE 秒开播放并支持拖动，同时自动缓存 faststart MP4 供再次打开秒开。",
                             );
                             about_row(ui, "数据目录", &data_dir);
                             about_row(

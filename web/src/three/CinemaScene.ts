@@ -5,7 +5,8 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { imgUrl } from "../api";
-import type { PlaybackState, PlayInfo, StageQuality, VideoCard, VideoDetail } from "../types";
+import { MseLivePlayer, isLiveMseSupported } from "../mse";
+import type { LiveStreamInfo, PlaybackState, PlayInfo, StageQuality, VideoCard, VideoDetail } from "../types";
 import type { StageScene } from "./engine";
 import { GradeShader, NOISE_GLSL, clamp, damp, disposeObject, makeGlowMaterial } from "./common";
 
@@ -340,6 +341,9 @@ export class CinemaScene implements StageScene {
   private videoAspect = 16 / 9;
   private posterAspect = 16 / 9;
   private listeners: [keyof HTMLMediaElementEventMap, EventListener][] = [];
+  /** DASH 实时混流（MSE）播放器；当前是否由实时混流驱动 */
+  private live: MseLivePlayer;
+  private liveActive = false;
 
   constructor(
     private readonly renderer: THREE.WebGLRenderer,
@@ -350,6 +354,7 @@ export class CinemaScene implements StageScene {
     this.video.playsInline = true;
     this.video.preload = "auto";
     this.video.crossOrigin = "anonymous";
+    this.live = new MseLivePlayer(this.video);
     this.videoTexture = new THREE.VideoTexture(this.video);
     this.videoTexture.colorSpace = THREE.NoColorSpace;
     this.videoTexture.minFilter = THREE.LinearFilter;
@@ -729,7 +734,8 @@ export class CinemaScene implements StageScene {
     this.loadSeq += 1;
     const seq = this.loadSeq;
     void seq;
-    // 停止上一首
+    // 停止上一首（含实时混流拉取）
+    this.stopLive();
     this.wantPlay = false;
     this.playing = false;
     this.ended = false;
@@ -740,8 +746,10 @@ export class CinemaScene implements StageScene {
     this.segIndex = 0;
     this.segOffset = 0;
     this.info = info;
-    this.segments = info.playInfo.urls.slice(0, 4);
-    this.segmentDurations = info.playInfo.segments.slice(0, this.segments.length);
+    const liveInfo = info.playInfo.live;
+    const useLive = !!(liveInfo && isLiveMseSupported(liveInfo.mime));
+    this.segments = useLive ? [] : info.playInfo.urls.slice(0, 4);
+    this.segmentDurations = useLive ? [] : info.playInfo.segments.slice(0, this.segments.length);
     this.totalDuration = info.playInfo.duration || info.video.duration || 0;
     this.qualityLabel = info.playInfo.quality_label || "高清 720P";
     this.wantPlay = info.autoplay;
@@ -752,6 +760,16 @@ export class CinemaScene implements StageScene {
     this.screenMat.uniforms.uVideoAspect.value = this.videoAspect;
 
     this.setPoster(info.video.pic);
+
+    if (useLive && liveInfo) {
+      // DASH 实时混流：MSE 边收边播，无需等待完整缓存
+      let resume = Math.max(0, info.resume || 0);
+      if (resume > 0 && this.totalDuration > 0 && resume >= this.totalDuration - 3) resume = 0;
+      this.pendingSeek = resume;
+      this.emitState();
+      this.startLive(liveInfo, this.wantPlay);
+      return;
+    }
 
     if (this.segments.length === 0) {
       this.fail("没有可用的视频流地址");
@@ -775,6 +793,66 @@ export class CinemaScene implements StageScene {
     this.loadSegment(startSeg, this.wantPlay);
   }
 
+  /** 启动 DASH 实时混流（MSE）播放。 */
+  private startLive(live: LiveStreamInfo, autoplay: boolean) {
+    this.loading = true;
+    this.buffering = true;
+    this.screenMat.uniforms.uDim.value = 0.8;
+    try {
+      this.video.pause();
+    } catch {
+      /* ignore */
+    }
+    const seq = this.loadSeq;
+    const started = this.live.start(live.url, live.mime, live.duration || this.totalDuration, {
+      onError: (msg) => {
+        if (seq !== this.loadSeq || !this.info) return;
+        this.fail(msg);
+      },
+    });
+    if (!started) {
+      this.fail("当前播放器不支持该清晰度的实时混流编码");
+      return;
+    }
+    this.liveActive = true;
+    this.applyVolume();
+    if (autoplay) this.tryAutoplay();
+  }
+
+  /** 停止实时混流拉取；`wasLive` 时同时卸下 MSE 的 blob src，避免释放对象地址触发误报错。 */
+  private stopLive() {
+    const wasLive = this.liveActive;
+    this.liveActive = false;
+    this.live.stop();
+    if (wasLive) {
+      try {
+        this.video.pause();
+      } catch {
+        /* ignore */
+      }
+      if ((this.video.getAttribute("src") || "").startsWith("blob:")) {
+        this.video.removeAttribute("src");
+        this.video.load();
+      }
+    }
+  }
+
+  private tryAutoplay() {
+    const p = this.video.play();
+    if (p && typeof p.catch === "function") {
+      p.catch((err: DOMException) => {
+        if (err && err.name === "NotAllowedError") {
+          this.loading = false;
+          this.buffering = false;
+          this.playing = false;
+          this.emitState();
+          this.callbacks.onAutoplayBlocked?.();
+        }
+        // AbortError 来自切源，忽略
+      });
+    }
+  }
+
   private loadSegment(index: number, autoplay: boolean) {
     const url = this.segments[index];
     if (!url) {
@@ -793,24 +871,22 @@ export class CinemaScene implements StageScene {
     v.src = url;
     v.load();
     this.applyVolume();
-    if (autoplay) {
-      const p = v.play();
-      if (p && typeof p.catch === "function") {
-        p.catch((err: DOMException) => {
-          if (err && err.name === "NotAllowedError") {
-            this.loading = false;
-            this.buffering = false;
-            this.playing = false;
-            this.emitState();
-            this.callbacks.onAutoplayBlocked?.();
-          }
-          // AbortError 来自切源，忽略
-        });
-      }
-    }
+    if (autoplay) this.tryAutoplay();
   }
 
   private fail(message: string) {
+    if (this.liveActive) {
+      // 实时混流失败：先停掉拉取并卸下 blob src，避免后续 video error 重复触发回退
+      this.liveActive = false;
+      this.live.stop();
+      try {
+        this.video.pause();
+      } catch {
+        /* ignore */
+      }
+      this.video.removeAttribute("src");
+      this.video.load();
+    }
     this.loading = false;
     this.buffering = false;
     this.playing = false;
@@ -1091,6 +1167,7 @@ export class CinemaScene implements StageScene {
 
   clearMedia() {
     this.loadSeq += 1;
+    this.stopLive();
     this.wantPlay = false;
     this.playing = false;
     this.ended = false;

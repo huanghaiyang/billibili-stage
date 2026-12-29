@@ -83,7 +83,7 @@ export interface QualityOption {
 /** 后台合流播放任务进度（/api/play?merge=1 进行中返回，或 GET /api/merge/<id> 查询）。 */
 export interface MergeProgress {
   id: string;
-  /** preparing / downloading / merging / done / error */
+  /** preparing / streaming / merging / done / error */
   status: string;
   phase: string;
   progress: number;
@@ -117,6 +117,20 @@ export interface PlayInfo {
   merged?: boolean;
   /** 合流尚未完成时的进度；完成后缺省 */
   merge?: MergeProgress;
+  /** DASH 实时混流：成片未缓存时下发 MSE fMP4 流地址与 MIME，前端可边下边播 */
+  live?: LiveStreamInfo;
+}
+
+/** DASH 实时混流（MSE fMP4）播放信息。 */
+export interface LiveStreamInfo {
+  id: string;
+  /** /api/live/<id>.mp4（chunked，随 ffmpeg 输出持续增长） */
+  url: string;
+  /** MSE SourceBuffer MIME，如 video/mp4; codecs="avc1.64001f,mp4a.40.2" */
+  mime: string;
+  duration: number;
+  quality: number;
+  quality_label: string;
 }
 
 export type DownloadStatus = "queued" | "resolving" | "downloading" | "merging" | "done" | "error" | "canceled";
