@@ -28,7 +28,7 @@
 | 实时混流与合流缓存（v1.5） | `src/merge.rs` | `MergeManager`（挂在 `Backend.merge`）：为仅 DASH 提供的高清档位启动 ffmpeg 边下边混任务（`-c copy -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 pipe:1`），把 fMP4 块追加写入 `<data_dir>/merge/<id>.live.part` 并通过 `live_stream` 尾随读取输出给 MSE；读完后 remux 为 faststart `<id>.mp4` 缓存；`mse_mime_for` 生成 MSE MIME、`live_path`/`final_path`、进度查询、按 2 GiB 上限（`BILISTAGE_MERGE_CACHE_MB`）按 mtime 淘汰最旧缓存、启动清理 `*.part`、成功后延迟 45s 删除 `.live.part` |
 | 后端聚合 | `src/backend.rs` | 持有 `BiliClient`、`StateStore`、`DownloadManager`、`MergeManager`、feed 缓存（TTL 180 秒，空结果不缓存，网络失败退回旧缓存）、图片内存缓存、`Hub` 客户端集合、`UiEvent` 通道（通知 CPUI，含 `Downloads`）；`playback()` 决定单文件代理、实时混流或合流缓存播放，`wrap_stream_input()` 把 DASH 单路流包装成 `/api/media` 代理 URL 供 ffmpeg 读取，`mark_merge_capability()` 合并 ffmpeg 可用性与清晰度目录状态 |
 | HTTP/WS 服务 | `src/server.rs` | axum 路由：REST API（含 `/api/play` 的 `merge=1` 与 `qualities` 目录、`/api/live/{name}` 实时 fMP4 流、`/api/merge/{id}`、`/api/merged/{name}` 本地 Range 流、`/api/downloads*`）、`/ws`、`/api/img`、`/api/media`、静态前端（debug 磁盘优先 / release 内嵌优先）、CORS |
-| 持久化 | `src/store.rs` | `state.json` 原子写入（写 `.tmp` 再 rename），收藏、历史（最多 60 条）、设置（含 `video_quality` 扩展档位与 `download_dir`） |
+| 持久化 | `src/store.rs` | `state.json` 原子写入（写 `.tmp` 再 rename），收藏、历史（最多 60 条）、设置（含 `video_quality` 扩展档位、`download_dir` 与 v1.6 `stage_glow`） |
 | 共享模型 | `src/protocol.rs` | `VideoCard`、`FeedResponse`、`PlayInfo` / `QualityOption`、`DownloadJob` / `DownloadsResponse`、`Settings`、`StateSnapshot` 等 REST/WS 数据结构，质量偏好/清晰度标签辅助函数，全量内容分区表 `CATEGORIES`（23 个主入口 + 128 个二级分区，`SubZone` / `CategoryInfo`）、`category_info()` 与 `category_groups()`（供 `/api/categories`） |
 
 ### 主进程内部的数据流
@@ -164,7 +164,7 @@ BiliApp（app.rs）
 ### 7.2 渲染引擎（`three/engine.ts`）
 
 - `WebGLRenderer`（antialias，`powerPreference: high-performance`），`ACESFilmicToneMapping`，`toneMappingExposure` 随场景调整。
-- `EffectComposer`：`RenderPass` → `UnrealBloomPass` → `OutputPass`；画质档位控制是否启用 Bloom 与粒子密度。
+- `EffectComposer`：`RenderPass` → `UnrealBloomPass` → `OutputPass`；画质档位控制是否启用 Bloom 与粒子密度；v1.6 新增独立的「舞台炫光」开关 `StageEngine.setGlow(enabled)`（不改变 `quality / pixelScale`，仅重新调用当前场景的 `setQuality(quality, quality !== "low", particleScale, glow)`）：关闭时 `bloomPass.enabled = bloomEnabled && glowEnabled = false`，并隐藏场景的 `haloMesh`（探索页小电视背光晕 / 放映厅银幕背后大光晕）；开启时按原画质档位恢复。探索场景、放映场景与引擎切换 `setActive` 时均传入 `glow`。
 - 画质档位（设置页可切，持久化到后端）：
 
 | 档位 | 渲染像素比上限 | Bloom | 粒子缩放 |
@@ -195,7 +195,7 @@ BiliApp（app.rs）
 
 ### 7.5 叠加层与独立外壳
 
-- `ui/overlay.ts`：探索模式左上角分区徽标、提示条、底部信息卡（序号、标题、UP、数据、进「进入 3D 放映厅」、「换一批」、左右箭头、分页点）；放映厅右上角返回、收藏、**下载按钮与下载弹层**、**真全屏按钮**、沉浸按钮，左上角标题与清晰度按钮/下拉菜单（v1.3 使用 `PlayInfo.qualities` 完整目录：每项显示档位名、`tags` 徽标（HDR/杜比视界 琥珀色，4K/8K/60帧/高码率/杜比音效 青色）、`note` 说明、禁用态、「当前实际」标记；v1.4 对可合流档位追加「合流」标签、可点击走合流播放；v1.5 将可合流档位标签改为「实时混流」（无 tags 时自动补上），note 兜底为「点击后实时混流播放（边下边混，首次自动缓存）」，未带 `merge_playable` 的目录保持禁用；无 `qualities` 时回退 `accept_quality`；菜单可滚动），居中加载遮罩 `#cin-loading`（v1.4 增加 `.center-body` 与 `#cin-loading-bar > i#cin-loading-fill`，「合流」加载时由 `setLoading(loading, title, sub, progress)` 第 4 个参数驱动 0–1 细进度条，普通加载不显示进度条；v1.5 实时混流加载文案为「正在实时混流… / DASH 音视频边下边混 · 正在预热曲面巨幕」），底部玻璃控制条（播放/时间/进度/音量/曲屏/弹幕开关/弹幕设置齿轮），底部弹出的弹幕设置面板（开关、不透明度、字号、速度、密度、显示区域），以及 `#cin-dl-panel` 下载弹层（自动 + 各清晰度单选、可下/需合流/需登录提示、ffmpeg 未检测警告条、开始下载、打开下载文件夹、当前视频任务卡片：进度条/阶段/速度/取消/重试/打开位置/移除/删除文件、保存目录）。清晰度菜单、弹幕面板、下载弹层三者互斥，点击外部或按 `Esc` 关闭；当 `rcmd_reason` 与分区名相同时不重复显示标签。
+- `ui/overlay.ts`：探索模式左上角分区徽标、提示条、底部信息卡（序号、标题、UP、数据、进「进入 3D 放映厅」、「换一批」、左右箭头、分页点）；放映厅右上角返回、收藏、**下载按钮与下载弹层**、**真全屏按钮**、沉浸按钮，左上角标题与清晰度按钮/下拉菜单（v1.3 使用 `PlayInfo.qualities` 完整目录：每项显示档位名、`tags` 徽标（HDR/杜比视界 琥珀色，4K/8K/60帧/高码率/杜比音效 青色）、`note` 说明、禁用态、「当前实际」标记；v1.4 对可合流档位追加「合流」标签、可点击走合流播放；v1.5 将可合流档位标签改为「实时混流」（无 tags 时自动补上），note 兜底为「点击后实时混流播放（边下边混，首次自动缓存）」，未带 `merge_playable` 的目录保持禁用；无 `qualities` 时回退 `accept_quality`；菜单可滚动），居中加载遮罩 `#cin-loading`（v1.4 增加 `.center-body` 与 `#cin-loading-bar > i#cin-loading-fill`，「合流」加载时由 `setLoading(loading, title, sub, progress)` 第 4 个参数驱动 0–1 细进度条，普通加载不显示进度条；v1.5 实时混流加载文案为「正在实时混流… / DASH 音视频边下边混 · 正在预热曲面巨幕」），底部玻璃控制条（播放/时间/进度/音量/**炫光开关**/曲屏/弹幕开关/弹幕设置齿轮；v1.6 的 `#cin-glow` 按钮由 `setGlow(on)` 同步高亮、太阳图标与「炫光 开 / 关」文案，点击回调 `onToggleGlow`），底部弹出的弹幕设置面板（开关、不透明度、字号、速度、密度、显示区域），以及 `#cin-dl-panel` 下载弹层（自动 + 各清晰度单选、可下/需合流/需登录提示、ffmpeg 未检测警告条、开始下载、打开下载文件夹、当前视频任务卡片：进度条/阶段/速度/取消/重试/打开位置/移除/删除文件、保存目录）。清晰度菜单、弹幕面板、下载弹层三者互斥，点击外部或按 `Esc` 关闭；当 `rcmd_reason` 与分区名相同时不重复显示标签。
 - `ui/shell.ts`：独立网页版专用 DOM 外壳（侧栏导航 + 顶栏搜索/刷新/真全屏/沉浸 + 播放条 + 搜索/收藏/历史/**下载管理**/设置面板），与 CPUI 原生壳的页面结构一一对应；侧栏分区树在启动时由 `loadCategories()` 拉取 `GET /api/categories` 后动态渲染（`setCategories()`），主分区行 = 选中按钮 + 独立展开/收起 chevron，展开后的二级分区缩进渲染在 `.sh-subs` 中；`syncSidebar()` 只同步高亮与展开状态、不重建 DOM，`updateChrome()` 会自动展开当前分类所在分组。读取失败时退回 `types.ts` 的内置 23 项兜底分组。侧栏新增「下载管理」入口与进行中数量徽标；`renderDownloads()` 渲染任务卡片（封面、标题、UP、质量徽标、进度、错误、成片文件名、操作按钮），「删除本地文件」为 3.6 秒两步确认；设置页新增「下载与本地文件」卡片（`#sh-dl-dir-input`、保存目录、恢复默认、打开当前目录、ffmpeg 状态）。`StageApp` 在独立模式下把阶段事件（播放状态、收藏变化、历史刷新、下载、全屏、toast）同步给它。
 - `styles.css`：深色星空玻璃拟态设计系统，CSS 变量 `--pink #FB7299`、`--cyan #22D3EE`、`--violet #A855F7`；v1.3 追加 `html.fs-shell`（真全屏时隐藏独立外壳侧栏/顶栏/播放条，使舞台占满视口）、`.q-badge` 清晰度徽标、`.dl-panel` / `.dl-q-*` 下载弹层、`.dlm-*` 下载管理页与 `.btn-danger(.confirming)` 两步确认样式；v1.4 追加 `.center-body`、`.cin-loading-bar` / `.cin-loading-fill`（合流进度条）与清晰度菜单「合流」标签样式；响应式适配窄屏。
 
@@ -211,7 +211,7 @@ BiliApp（app.rs）
   - **搜索**：关键词、分页、总数、结果卡片列表、空态/加载态；支持「3D 播放」。
   - **收藏 / 历史**：卡片列表、进度条、继续播放、单项删除、两步确认清空；历史最多 60 条。
   - **下载管理（v1.3）**：`Route::Downloads`，标题显示任务数 / 进行中数 / ffmpeg 状态，列表展示任务卡片（标题、BV、清晰度与 HDR / 杜比视界 / DASH 合流 / 自动标签、状态与进度条、已下载 / 总字节与速度、错误 / note / 成片文件），支持取消 / 重试 / 打开位置 / 移除记录 / 两步确认删除本地文件；`Msg::Downloads(DownloadsResponse)` 与 `UiEvent::Downloads` 实时刷新。
-- **设置**：SESSDATA 输入/保存/清除（只显示尾号）、3D 舞台（渲染画质分段 极致/均衡/省电、自动环绕星轨开关、重载 3D 舞台、在浏览器打开 3D 网页版）、播放与弹幕（视频清晰度 自动/1080P/720P/480P/360P、弹幕开关、不透明度、字号、速度、密度、显示区域，均为 CPUI 分段/开关控件，变更后经 `POST /api/settings` 持久化并由 `settings` 消息即时同步到舞台）、**下载与本地文件**（下载目录输入框 + 保存目录 / 恢复默认 / 打开当前目录，显示当前生效目录与 ffmpeg 状态，经 `download_dir` patch 持久化）与关于（版本 v1.5.0、数据目录，关于页新增「实时混流」架构说明行）。
+- **设置**：SESSDATA 输入/保存/清除（只显示尾号）、3D 舞台（渲染画质分段 极致/均衡/省电、**舞台炫光开关**（`pref_stage_glow`，改变生成 `stage_glow` patch）、自动环绕星轨开关、重载 3D 舞台、在浏览器打开 3D 网页版）、播放与弹幕（视频清晰度 自动/1080P/720P/480P/360P、弹幕开关、不透明度、字号、速度、密度、显示区域，均为 CPUI 分段/开关控件，变更后经 `POST /api/settings` 持久化并由 `settings` 消息即时同步到舞台）、**下载与本地文件**（下载目录输入框 + 保存目录 / 恢复默认 / 打开当前目录，显示当前生效目录与 ffmpeg 状态，经 `download_dir` patch 持久化）与关于（版本 v1.6.0、数据目录，关于页含「实时混流」与「舞台炫光」架构说明行）。
 - **真全屏（v1.3）**：`BiliApp::set_fullscreen(on)` 只在探索 / 放映厅且舞台在线时生效；`fullscreen` 与 `immersive` 共用 `apply_stage_layout()`（`layout.txt` 写 0 边距并向舞台发 `layout immersive:true`），同时向舞台发 `{type:"fullscreen", on}` 控制画面内「退出全屏」按钮；`pending_fullscreen` 在 `ui()` 每帧消费并调用 `ui.set_fullscreen(on)`。`ui.rs` 处理 `F11` 切换与 `Esc`（先取消删除确认 → 退全屏 → 退沉浸）；全屏时主窗口无边框铺满屏幕，中间区域用占位文案提示按 F11 / Esc 或画面内按钮退出。
 - 舞台消息处理（`app.rs::handle_stage_event`）：
   - `stage_ready`：标记在线，推送设置（含 `download_dir`）与当前路由/视频，并在全屏时补发 `fullscreen` + `layout`；
@@ -232,13 +232,13 @@ BiliApp（app.rs）
 | --- | --- | --- | --- |
 | 收藏 | CPUI 收藏按钮 / 舞台 ♥ / 网页版面板 | `POST /api/favorites` → `state.json` | CPUI 侧栏计数与收藏页、舞台 ♥ 状态、独立网页版面板 |
 | 观看历史与进度 | 舞台播放时周期上报 + 暂停/切换/结束时的 `progress` | `POST /api/progress` → `state.json` | CPUI 历史页、网页版历史面板 |
-| 设置（SESSDATA / 舞台渲染画质 / 自动旋转 / 视频清晰度（含扩展档位）/ 弹幕开关、不透明度、字号、速度、密度、显示区域 / 下载目录 `download_dir` / 音量） | CPUI 设置页 / 网页版设置面板 / 放映厅清晰度菜单与弹幕设置面板 / 下载弹层 / 舞台音量滑块 | `POST /api/settings` → `state.json` | 启动时回灌 CPUI 与舞台（`settings` 消息；`video_quality` 变化且舞台在放映厅时按当前进度重载视频；`download_dir` 写入新任务的 `DownloadJob.dir`） |
+| 设置（SESSDATA / 舞台渲染画质 / 舞台炫光 / 自动旋转 / 视频清晰度（含扩展档位）/ 弹幕开关、不透明度、字号、速度、密度、显示区域 / 下载目录 `download_dir` / 音量） | CPUI 设置页 / 网页版设置面板 / 放映厅清晰度菜单、弹幕设置面板与「炫光」快捷按钮 / 下载弹层 / 舞台音量滑块 | `POST /api/settings` → `state.json` | 启动时回灌 CPUI 与舞台（`settings` 消息；`video_quality` 变化且舞台在放映厅时按当前进度重载视频；`download_dir` 写入新任务的 `DownloadJob.dir`；`stage_glow` 经 `applyPublicSettings` 调 `engine.setGlow` + `cinemaOv.setGlow`，CPUI 侧同步 `pref_stage_glow`） |
 | 下载任务队列 | 舞台/CPUI 发起 `POST /api/downloads*`，`DownloadManager` 在后台更新 | `<data_dir>/downloads.json` + 成片文件在任务 `dir` | CPUI 下载管理页、独立网页版下载管理页与放映厅下载弹层（WS `downloads` 广播 + `UiEvent::Downloads`） |
 | 舞台在线状态 / 真全屏 | `/ws` 连接数边界 / CPUI `set_fullscreen` 与舞台 `request_fullscreen` | 内存（`fullscreen` 不持久化） | CPUI 顶栏/侧栏状态、舞台 `layout` 与 `fullscreen` 消息、画面内退出全屏按钮 |
 
 - **谁持久化什么**：舞台侧的收藏切换由舞台自己 `POST /api/favorites` 后发 `favorite_changed`，CPUI 只同步 UI；CPUI 侧点 ♥ 则由 CPUI 写后端并发 `command set_favorite` 给舞台。
 - **历史去重与上限**：`store.rs` 按 `bvid` 合并更新进度与时间，按最近观看排序，超过 60 条裁剪。
-- **设置回灌**：`apply_snapshot` 会用 `/api/state` 的 `settings` 覆盖 CPUI 本地偏好并 `sync_settings_to_stage`，所以前端/网页版改设置必须走后端 `patchSettings`，否则会被下一次快照覆盖。
+- **设置回灌**：`apply_snapshot` 会用 `/api/state` 的 `settings` 覆盖 CPUI 本地偏好（含 `pref_stage_glow`）并 `sync_settings_to_stage`（`stage_glow` 字段随 `settings` 消息推送），所以前端/网页版改设置必须走后端 `patchSettings`，否则会被下一次快照覆盖。
 
 ---
 
@@ -257,7 +257,7 @@ BiliApp（app.rs）
 
 ## 11. 测试与验证方式
 
-- **Rust 单元测试**（`cargo test --lib`，43 项）：协议分区唯一性/覆盖度（23 个主入口 + 128 个二级分区、主分区与 `sub-<tid>` 双向可解析）、SESSDATA 脱敏、清晰度预设与 qn 双向映射（含扩展档位）、完整清晰度目录与 HDR / 杜比视界 / 8K / 4K / 60帧 徽标及 `merge_playable`（`quality_catalog_lists_full_tiers_and_hdr_flags`，含 DASH 带音轨可合流、无音轨不可合流用例）、旧版 state.json 新设置字段默认值、WBI 参数编码（保留 `-._~`、中文 URL 编码、参数排序）、北京时间日期换算与 `newlist_rank` 卡片解析、父分区卡片按 `tname` 过滤（含改名别名）、PGC ep_id 解析与试看/备用源/DASH 按期望清晰度回退、URL 白名单/规范化、`util` 格式化与 HTML 清理、`store` 持久化/历史裁剪/设置归一化与钳制（含 `download_dir` 裁剪、扩展 `video_quality`）、下载管理器（文件名清理与重名去重、下载目录解析、`downloads.json` 中断任务标记与持久化、`BILISTAGE_FFMPEG` 探测）、实时混流与合流缓存管理器（安全缓存键校验、命中磁盘成片的 `done` 状态与非法 id 拒绝、启动清理遗留 `.part` / `.live.part` / `.merge.mp4`、任务状态活跃判定、`mse_mime_for` codec 拼接、`get_or_start_live` 进度状态与 `live_path`、`live_stream` 尾随增长文件直至完成（分两段写入的 tokio 测试）、任务出错时 `live_stream` 返回流错误）、`/api/merged` Range 解析（`start-end` / 开区间 / 越界截断 / 非法 416）、`Hub` 连接边界与广播等。
+- **Rust 单元测试**（`cargo test --lib`，43 项）：协议分区唯一性/覆盖度（23 个主入口 + 128 个二级分区、主分区与 `sub-<tid>` 双向可解析）、SESSDATA 脱敏、清晰度预设与 qn 双向映射（含扩展档位）、完整清晰度目录与 HDR / 杜比视界 / 8K / 4K / 60帧 徽标及 `merge_playable`（`quality_catalog_lists_full_tiers_and_hdr_flags`，含 DASH 带音轨可合流、无音轨不可合流用例）、旧版 state.json 新设置字段默认值（含 `stage_glow` 默认 `true`）、WBI 参数编码（保留 `-._~`、中文 URL 编码、参数排序）、北京时间日期换算与 `newlist_rank` 卡片解析、父分区卡片按 `tname` 过滤（含改名别名）、PGC ep_id 解析与试看/备用源/DASH 按期望清晰度回退、URL 白名单/规范化、`util` 格式化与 HTML 清理、`store` 持久化/历史裁剪/设置归一化与钳制（含 `download_dir` 裁剪、扩展 `video_quality`、`stage_glow` 开关持久化）、下载管理器（文件名清理与重名去重、下载目录解析、`downloads.json` 中断任务标记与持久化、`BILISTAGE_FFMPEG` 探测）、实时混流与合流缓存管理器（安全缓存键校验、命中磁盘成片的 `done` 状态与非法 id 拒绝、启动清理遗留 `.part` / `.live.part` / `.merge.mp4`、任务状态活跃判定、`mse_mime_for` codec 拼接、`get_or_start_live` 进度状态与 `live_path`、`live_stream` 尾随增长文件直至完成（分两段写入的 tokio 测试）、任务出错时 `live_stream` 返回流错误）、`/api/merged` Range 解析（`start-end` / 开区间 / 越界截断 / 非法 416）、`Hub` 连接边界与广播等。
 - **前端类型检查**：`npm run build` 内含 `tsc --noEmit`（由 `package.json` 的 build 脚本执行）与 Vite 产物压缩。
 - **实机联调**：
   - WebView2 通过 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9229` 暴露 CDP，可读取 `window.__BILISTAGE__` 状态、截图、验证 GPU 渲染器、播放时间推进与错误为空；
@@ -265,6 +265,7 @@ BiliApp（app.rs）
   - 独立网页版用无头 Edge（`--headless=new --remote-debugging-port=9333`）验证 GPU WebGL 渲染、面板交互与搜索；
   - 合流播放（v1.4）实测（独立网页版 + 本地服务 `--web --port 17861`）：480P DASH 从 `/api/play?merge=1` 返回 `merge` 进度 → 轮询到 `done` → 再次请求返回 `/api/merged/…mp4` 并在 3D 曲面巨幕播放（加载遮罩显示「正在合流 清晰 480P」细进度条与阶段）；`Range: bytes=0-99` 返回 206 / `Content-Range: bytes 0-99/32106235`；拖动到 120s 后继续播放正常（Range 分段读取）；缓存命中时直接秒开；模拟合流档位解码失败后自动回退到 `auto` 单文件（720P）并保持进度播放；720P↔480P 切换、清晰度菜单「合流」标签与 note、非合并模式目录 note、未知 id 404 均已验证（截图 `shots/31`–`33`）；
   - 实时混流（v1.5）实测（独立网页版 + `--web --port 17861` + 本机 ffmpeg，测试稿件 `BV1BybT64E12` 480P DASH）：`/api/play?...&quality=32&merge=1` 返回 `live`（mime `video/mp4; codecs="avc1.64001F,mp4a.40.2"`，计划时长 308s）；`/api/live/<id>.mp4` HTTP 200 `video/mp4` chunked，约 1.2s 首字节、约 3.5s 传完 31.9MB live.part；无头 Edge 中 blob MSE 播放起播约 1.2–1.8s（二次时间线 `playing=true` 1214ms、`currentTime>0.3` 1832ms），播放条提前显示 `05:08`，拖动到 200s / 30s 继续播放，缓存封装完成后（成片 32,106,287B）重开同档位命中 `/api/merged/…mp4` 并 1.2s 内从 120s 续播；模拟 `MediaSource.isTypeSupported=false` 时自动走等待路径（遮罩「正在合流 清晰 480P」进度条，轮询完成后播放）；拦截 `/api/live/` 返回 500 时自动回退 `quality=auto` 单文件 720P 播放并 toast；截图 `shots/34`–`38`；
+  - 舞台炫光开关（v1.6）实测（独立网页版 + `--web --port 17862`，无头 Edge + CDP 脚本）：默认 `stage_glow=true`，探索页 `engine.glow=true`、`explore.bloomPass.enabled=true`、`explore.haloMesh.visible=true`；设置页点击「舞台炫光」开关后即时 `engine.glow=false`、探索页 `bloomPass.enabled=false` 且 `haloMesh.visible=false`、`/api/settings` 返回 `stage_glow=false`；刷新页面后仍保持关闭且探索页 Bloom/光晕均关；在关闭状态下进入放映厅播放 480P 实时混流，`CinemaScene.bloomPass.enabled=false`、`haloMesh.visible=false`，底部按钮显示「炫光 关」；点击底部「炫光」按钮播放中即时恢复 `bloomPass.enabled=true`、`haloMesh.visible=true` 并 toast「舞台炫光已开启」，再点一次即时关闭并 toast「舞台炫光已关闭」，`/api/settings` 同步 `true/false`；截图 `shots/39`–`44`；
   - release 单文件版用 `--web --port 17861` 验证内嵌前端与热门/搜索接口。
 - `shots/` 内截图即上述验证的真实产物。`00-overview-*.jpg` 是原生壳截图与对应 1722×1065 舞台截图的拼合预览（原因见 README 说明）。
 

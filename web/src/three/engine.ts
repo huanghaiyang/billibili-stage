@@ -8,7 +8,7 @@ export interface StageScene {
   /** 使用自己的 EffectComposer 渲染一帧。 */
   render(dt: number, elapsed: number): void;
   resize(width: number, height: number, pixelRatio: number): void;
-  setQuality(quality: StageQuality, bloomEnabled: boolean, particleScale: number): void;
+  setQuality(quality: StageQuality, bloomEnabled: boolean, particleScale: number, glowEnabled: boolean): void;
   activate?(): void;
   deactivate?(): void;
   onPointerMove?(nx: number, ny: number, px: number, py: number): void;
@@ -28,6 +28,8 @@ export class StageEngine {
   private width = 1;
   private height = 1;
   private quality: StageQuality = "balanced";
+  /** 舞台炫光：关闭后停用 Bloom 后处理与银幕 / 小电视背后的光晕（与画质档位独立）。 */
+  private glow = true;
   private pixelScale = 1.0;
   private active: StageScene | null = null;
   private raf = 0;
@@ -84,7 +86,7 @@ export class StageEngine {
     scene?.activate?.();
     if (scene) {
       const pr = this.pixelRatio();
-      scene.setQuality(this.quality, this.quality !== "low", this.particleScale());
+      scene.setQuality(this.quality, this.quality !== "low", this.particleScale(), this.glow);
       scene.resize(this.width, this.height, pr);
     }
   }
@@ -109,8 +111,19 @@ export class StageEngine {
     if (this.quality === q) return;
     this.quality = q;
     this.pixelScale = 1.0;
-    this.active?.setQuality(this.quality, this.quality !== "low", this.particleScale());
+    this.active?.setQuality(this.quality, this.quality !== "low", this.particleScale(), this.glow);
     this.applyResolution();
+  }
+
+  /** 开关舞台炫光：即时作用于当前场景（探索页 / 放映厅），不改变画质档位与像素比。 */
+  setGlow(enabled: boolean) {
+    if (this.glow === enabled) return;
+    this.glow = enabled;
+    this.active?.setQuality(this.quality, this.quality !== "low", this.particleScale(), this.glow);
+  }
+
+  getGlow(): boolean {
+    return this.glow;
   }
 
   private pixelRatio(): number {

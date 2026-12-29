@@ -31,7 +31,7 @@
 
 ### PublicSettings
 
-`sessdata_set: bool`、`sessdata_tail: string`（SESSDATA 末 6 位）、`stage_quality: "high" | "balanced" | "low"`（3D 舞台渲染画质）、`auto_rotate: bool`、`danmaku: bool`、`volume: f64`（0–1）、`video_quality: string`（视频清晰度偏好：`auto` / `1080` / `720` / `480` / `360`，v1.3 也接受扩展值 `qn125` / `qn126` / `qn120` / `qn116` / `qn112` / `136` / `HDR` / `DV` / `4K` / `1080P60` / `1080P+` / `8K` 等）、`danmaku_opacity: f64`（0.3–1.0）、`danmaku_scale: f64`（0.7–1.6）、`danmaku_speed: f64`（0.5–2.0）、`danmaku_density: "sparse" | "normal" | "dense"`、`danmaku_area: "full" | "half"`（弹幕显示区域）、`download_dir: string`（下载保存目录，空字符串表示默认 `<data_dir>/downloads`）。旧版 `state.json` 缺字段时自动用默认值补齐（`auto / 0.85 / 1.0 / 1.0 / normal / full / ""`）。
+`sessdata_set: bool`、`sessdata_tail: string`（SESSDATA 末 6 位）、`stage_quality: "high" | "balanced" | "low"`（3D 舞台渲染画质）、`stage_glow: bool`（v1.6 舞台炫光：是否启用 Bloom 辉光后处理与银幕 / 小电视背后光晕，默认 `true`）、`auto_rotate: bool`、`danmaku: bool`、`volume: f64`（0–1）、`video_quality: string`（视频清晰度偏好：`auto` / `1080` / `720` / `480` / `360`，v1.3 也接受扩展值 `qn125` / `qn126` / `qn120` / `qn116` / `qn112` / `136` / `HDR` / `DV` / `4K` / `1080P60` / `1080P+` / `8K` 等）、`danmaku_opacity: f64`（0.3–1.0）、`danmaku_scale: f64`（0.7–1.6）、`danmaku_speed: f64`（0.5–2.0）、`danmaku_density: "sparse" | "normal" | "dense"`、`danmaku_area: "full" | "half"`（弹幕显示区域）、`download_dir: string`（下载保存目录，空字符串表示默认 `<data_dir>/downloads`）。旧版 `state.json` 缺字段时自动用默认值补齐（`stage_glow` 缺省为 `true`；`auto / 0.85 / 1.0 / 1.0 / normal / full / ""`）。
 
 ### StateSnapshot
 
@@ -42,7 +42,7 @@
   "settings": PublicSettings,
   "account": { "logged_in": false, "uname": "", "mid": 0, "face": "", "level": 0 },
   "data_dir": "D:\\sgames\\bili-stage\\.runtime\\data",
-  "version": "1.5.0"
+  "version": "1.6.0"
 }
 ```
 
@@ -317,6 +317,7 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 {
   "sessdata": "可选，传空字符串清除",
   "stage_quality": "high",
+  "stage_glow": true,
   "auto_rotate": true,
   "danmaku": true,
   "volume": 0.85,
@@ -330,7 +331,7 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 }
 ```
 
-  返回更新后的 `StateSnapshot`。`sessdata` 改变后会立即注入 B 站客户端。新字段在存储层统一归一化/钳制：`video_quality` 支持 `auto/1080/720/480/360` 及扩展档位（`qn125`/`qn126`/`qn120`/`qn116`/`qn112`/`136`/`HDR`/`DV`/`4K`/`1080P60`/`1080P+`/`8K` 等，`1080p` 等写法归一，非法值回落 `auto`）；`danmaku_opacity` 钳制到 0.3–1.0、`danmaku_scale` 0.7–1.6、`danmaku_speed` 0.5–2.0（`NaN`/非有限值回落默认）；`danmaku_density` 只认 `sparse/normal/dense`（其余回落 `normal`）；`danmaku_area` 只认 `full/half`（其余回落 `full`）；`download_dir` 去除首尾空白并截断到最多 260 个字符（空字符串表示恢复默认 `<data_dir>/downloads`）。新任务创建时会把解析后的实际下载目录写入 `DownloadJob.dir` 并固定下来，后续改设置只影响新任务；如目录无法创建，任务会以明确错误结束。
+  返回更新后的 `StateSnapshot`。`sessdata` 改变后会立即注入 B 站客户端。`stage_glow=false` 时前端立即停用探索页与放映厅的 `UnrealBloomPass` 并隐藏银幕 / 小电视背后的大光晕平面（不改变 `stage_quality` 档位、粒子、光束、弹幕与像素比）；`true` 时按画质档位恢复 Bloom 与光晕。新字段在存储层统一归一化/钳制：`video_quality` 支持 `auto/1080/720/480/360` 及扩展档位（`qn125`/`qn126`/`qn120`/`qn116`/`qn112`/`136`/`HDR`/`DV`/`4K`/`1080P60`/`1080P+`/`8K` 等，`1080p` 等写法归一，非法值回落 `auto`）；`danmaku_opacity` 钳制到 0.3–1.0、`danmaku_scale` 0.7–1.6、`danmaku_speed` 0.5–2.0（`NaN`/非有限值回落默认）；`danmaku_density` 只认 `sparse/normal/dense`（其余回落 `normal`）；`danmaku_area` 只认 `full/half`（其余回落 `full`）；`download_dir` 去除首尾空白并截断到最多 260 个字符（空字符串表示恢复默认 `<data_dir>/downloads`）。新任务创建时会把解析后的实际下载目录写入 `DownloadJob.dir` 并固定下来，后续改设置只影响新任务；如目录无法创建，任务会以明确错误结束。
 
 - `POST /api/favorites`：`favorited=false` 表示取消收藏；`video.bvid` 为空时直接返回当前快照。
 - `POST /api/progress`：`progress` 小于 0.5 秒的记录由调用方过滤；服务端按 `bvid` 合并历史并更新 `watched_at`。
@@ -420,7 +421,7 @@ WBI 签名搜索（`search_type=video`），每页 20 条，标题中的高亮�
 
 | `type` | 字段 | 说明 |
 | --- | --- | --- |
-| `settings` | `settings: { stage_quality?, auto_rotate?, danmaku?, video_quality?, danmaku_opacity?, danmaku_scale?, danmaku_speed?, danmaku_density?, danmaku_area?, download_dir? }` | 更新舞台渲染画质/自动旋转/视频清晰度/弹幕开关与弹幕外观设置/下载目录（字段可缺省，缺失字段保持不变）；`video_quality` 变化且舞台正在放映厅时，舞台会按当前进度重载当前视频；`download_dir` 用于下载弹层显示默认保存目录 |
+| `settings` | `settings: { stage_quality?, stage_glow?, auto_rotate?, danmaku?, video_quality?, danmaku_opacity?, danmaku_scale?, danmaku_speed?, danmaku_density?, danmaku_area?, download_dir? }` | 更新舞台渲染画质/舞台炫光开关/自动旋转/视频清晰度/弹幕开关与弹幕外观设置/下载目录（字段可缺省，缺失字段保持不变）；`video_quality` 变化且舞台正在放映厅时，舞台会按当前进度重载当前视频；`download_dir` 用于下载弹层显示默认保存目录 |
 | `route` | `route: "explore"`, `category?: string` | 切回星轨画廊；`category` 为分区 id（缺省用当前分区） |
 | `open_video` | `bvid`, `video: VideoCard`, `resume?: number`, `autoplay?: bool` | 在放映厅打开视频；`resume` 为续播秒数，`autoplay` 默认 true |
 | `command` | `action: "toggle_play"` | 在放映厅内切换播放/暂停；若舞台停留在探索模式但有 `currentCard`，则以 `resume` 重新进入放映厅 |

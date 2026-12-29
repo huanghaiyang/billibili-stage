@@ -61,6 +61,7 @@ const DEFAULT_SETTINGS: PublicSettings = {
   sessdata_set: false,
   sessdata_tail: "",
   stage_quality: "balanced",
+  stage_glow: true,
   auto_rotate: true,
   danmaku: true,
   volume: 0.85,
@@ -103,7 +104,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.5.0";
+  private version = "1.6.0";
 
   // 合流播放
   private lastPlayInfo: PlayInfo | null = null;
@@ -190,6 +191,7 @@ export class StageApp {
       onToggleMute: () => this.toggleMute(),
       onToggleCurve: () => this.toggleCurve(),
       onToggleDanmaku: () => this.toggleDanmaku(),
+      onToggleGlow: () => this.toggleGlow(),
       onSelectQuality: (value) => void this.changeVideoQuality(value),
       onDanmakuSettings: (patch) => this.updateDanmakuSettings(patch),
       onStartDownload: (quality) => void this.startCurrentDownload(quality),
@@ -375,6 +377,7 @@ export class StageApp {
         const next: PublicSettings = {
           ...this.settings,
           ...(typeof s.stage_quality === "string" ? { stage_quality: s.stage_quality } : {}),
+          ...(typeof s.stage_glow === "boolean" ? { stage_glow: s.stage_glow } : {}),
           ...(typeof s.auto_rotate === "boolean" ? { auto_rotate: s.auto_rotate } : {}),
           ...(typeof s.danmaku === "boolean" ? { danmaku: s.danmaku } : {}),
           ...(typeof s.video_quality === "string" ? { video_quality: normalizeQualityPref(s.video_quality) } : {}),
@@ -489,7 +492,9 @@ export class StageApp {
 
   private applyPublicSettings(pub: PublicSettings) {
     this.settings = { ...this.settings, ...pub };
+    this.engine.setGlow(this.settings.stage_glow !== false);
     this.engine.setQuality(normalizeQuality(this.settings.stage_quality));
+    this.cinemaOv.setGlow(this.settings.stage_glow !== false);
     this.explore.setAutoRotate(this.settings.auto_rotate);
     this.danmaku.setEnabled(this.settings.danmaku);
     const dm = this.danmakuConfig();
@@ -508,6 +513,7 @@ export class StageApp {
     // 先本地生效，界面立即响应
     const local: PublicSettings = { ...this.settings };
     if (patch.stage_quality !== undefined) local.stage_quality = patch.stage_quality;
+    if (patch.stage_glow !== undefined) local.stage_glow = patch.stage_glow;
     if (patch.auto_rotate !== undefined) local.auto_rotate = patch.auto_rotate;
     if (patch.danmaku !== undefined) local.danmaku = patch.danmaku;
     if (patch.volume !== undefined) local.volume = patch.volume;
@@ -1319,6 +1325,20 @@ export class StageApp {
       .patchSettings({ danmaku: next })
       .then((snap) => {
         this.settings = { ...this.settings, ...snap.settings, danmaku: next };
+        if (this.shell && this.panel === "settings") this.shell.renderSettings(this.settingsPayload());
+      })
+      .catch(() => undefined);
+  }
+
+  /** 舞台炫光快捷开关：关闭 Bloom 辉光后处理与银幕 / 小电视背后光晕，并持久化到设置。 */
+  private toggleGlow() {
+    const next = !(this.settings.stage_glow !== false);
+    this.applyPublicSettings({ ...this.settings, stage_glow: next });
+    if (!this.embed) this.showStageToast(next ? "舞台炫光已开启" : "舞台炫光已关闭");
+    void api
+      .patchSettings({ stage_glow: next })
+      .then((snap) => {
+        this.settings = { ...this.settings, ...snap.settings, stage_glow: next };
         if (this.shell && this.panel === "settings") this.shell.renderSettings(this.settingsPayload());
       })
       .catch(() => undefined);

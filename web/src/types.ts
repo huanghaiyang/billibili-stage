@@ -210,6 +210,8 @@ export interface PublicSettings {
   sessdata_set: boolean;
   sessdata_tail: string;
   stage_quality: string;
+  /** 3D 舞台炫光（Bloom 辉光后处理 + 银幕 / 小电视背后光晕）；关闭后画面更干净、更省 GPU。 */
+  stage_glow: boolean;
   auto_rotate: boolean;
   danmaku: boolean;
   volume: number;
@@ -347,6 +349,7 @@ export interface StateSnapshot {
 export interface SettingsPatch {
   sessdata?: string;
   stage_quality?: string;
+  stage_glow?: boolean;
   auto_rotate?: boolean;
   danmaku?: boolean;
   volume?: number;

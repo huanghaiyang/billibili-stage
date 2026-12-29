@@ -179,6 +179,9 @@ impl Store {
                     _ => "balanced".into(),
                 };
             }
+            if let Some(v) = patch.stage_glow {
+                s.stage_glow = v;
+            }
             if let Some(v) = patch.auto_rotate {
                 s.auto_rotate = v;
             }
@@ -388,6 +391,7 @@ mod tests {
             .patch_settings(SettingsPatch {
                 sessdata: Some("  abc123  ".into()),
                 stage_quality: Some("ULTRA".into()),
+                stage_glow: Some(false),
                 auto_rotate: Some(false),
                 danmaku: Some(false),
                 volume: Some(9.0),
@@ -402,6 +406,7 @@ mod tests {
             .await;
         assert_eq!(s.sessdata, "abc123");
         assert_eq!(s.stage_quality, "balanced");
+        assert!(!s.stage_glow);
         assert!(!s.auto_rotate);
         assert!(!s.danmaku);
         assert_eq!(s.volume, 1.0);

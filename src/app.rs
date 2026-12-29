@@ -119,6 +119,7 @@ pub struct BiliApp {
 
     // 设置镜像
     pub pref_quality: String,
+    pub pref_stage_glow: bool,
     pub pref_auto_rotate: bool,
     pub pref_danmaku: bool,
     pub pref_video_quality: String,
@@ -179,6 +180,7 @@ impl BiliApp {
         let data_dir = backend.data_dir_string();
         let stage = StageController::new(port, backend.data_dir.clone());
         let pref_quality = persisted.settings.stage_quality.clone();
+        let pref_stage_glow = persisted.settings.stage_glow;
         let pref_auto_rotate = persisted.settings.auto_rotate;
         let pref_danmaku = persisted.settings.danmaku;
         let pref_video_quality = persisted.settings.video_quality.clone();
@@ -231,6 +233,7 @@ impl BiliApp {
             history: persisted.history,
             account: AccountInfo::default(),
             pref_quality,
+            pref_stage_glow,
             pref_auto_rotate,
             pref_danmaku,
             pref_video_quality,
@@ -460,6 +463,7 @@ impl BiliApp {
         self.history = snap.history;
         self.account = snap.account;
         self.pref_quality = snap.settings.stage_quality;
+        self.pref_stage_glow = snap.settings.stage_glow;
         self.pref_auto_rotate = snap.settings.auto_rotate;
         self.pref_danmaku = snap.settings.danmaku;
         self.pref_video_quality = snap.settings.video_quality;
@@ -499,6 +503,7 @@ impl BiliApp {
                 "type": "settings",
                 "settings": {
                     "stage_quality": self.pref_quality,
+                    "stage_glow": self.pref_stage_glow,
                     "auto_rotate": self.pref_auto_rotate,
                     "danmaku": self.pref_danmaku,
                     "video_quality": self.pref_video_quality,

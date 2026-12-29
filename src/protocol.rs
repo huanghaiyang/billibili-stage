@@ -712,6 +712,9 @@ pub struct Settings {
     /// high / balanced / low
     #[serde(default = "default_quality")]
     pub stage_quality: String,
+    /// 3D 舞台炫光（Bloom 辉光后处理 + 银幕/小电视背后光晕）；关闭后画面更干净、GPU 占用更低
+    #[serde(default = "default_true")]
+    pub stage_glow: bool,
     #[serde(default = "default_true")]
     pub auto_rotate: bool,
     /// 弹幕总开关
@@ -825,6 +828,7 @@ impl Default for Settings {
         Self {
             sessdata: String::new(),
             stage_quality: default_quality(),
+            stage_glow: true,
             auto_rotate: true,
             danmaku: true,
             volume: default_volume(),
@@ -844,6 +848,7 @@ pub struct PublicSettings {
     pub sessdata_set: bool,
     pub sessdata_tail: String,
     pub stage_quality: String,
+    pub stage_glow: bool,
     pub auto_rotate: bool,
     pub danmaku: bool,
     pub volume: f64,
@@ -867,6 +872,7 @@ impl From<&Settings> for PublicSettings {
                 String::new()
             },
             stage_quality: s.stage_quality.clone(),
+            stage_glow: s.stage_glow,
             auto_rotate: s.auto_rotate,
             danmaku: s.danmaku,
             volume: s.volume,
@@ -887,6 +893,8 @@ pub struct SettingsPatch {
     pub sessdata: Option<String>,
     #[serde(default)]
     pub stage_quality: Option<String>,
+    #[serde(default)]
+    pub stage_glow: Option<bool>,
     #[serde(default)]
     pub auto_rotate: Option<bool>,
     #[serde(default)]
@@ -1057,6 +1065,7 @@ mod tests {
         assert_eq!(quality_slug_for_qn(999), None);
         // 旧版 state.json 缺少新字段时用安全默认值补齐
         let s: Settings = serde_json::from_str(r#"{"sessdata":"x","stage_quality":"high"}"#).unwrap();
+        assert!(s.stage_glow, "旧 state.json 缺少 stage_glow 时默认开启炫光");
         assert_eq!(s.video_quality, "auto");
         assert!((s.danmaku_opacity - 0.85).abs() < 1e-9);
         assert_eq!(s.danmaku_density, "normal");

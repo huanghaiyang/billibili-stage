@@ -1356,6 +1356,7 @@ impl BiliApp {
 
         let account = self.account.clone();
         let mut quality = self.pref_quality.clone();
+        let mut stage_glow = self.pref_stage_glow;
         let mut auto_rotate = self.pref_auto_rotate;
         let mut danmaku = self.pref_danmaku;
         let mut video_quality = self.pref_video_quality.clone();
@@ -1477,6 +1478,16 @@ impl BiliApp {
                                 if changed {
                                     quality = q;
                                 }
+                            });
+
+                            ui.row().w_fill().items_center().gap(14).children(|ui| {
+                                ui.column().w(250).gap(2).children(|ui| {
+                                    ui.text("舞台炫光").text_size(14.0).font_semibold();
+                                    ui.text("关闭后停用 Bloom 辉光后处理与银幕 / 小电视背后的光晕，保留粒子、光束与画质档位；画面更干净、更省 GPU。")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                ui.switch(&mut stage_glow, "开启舞台炫光");
                             });
 
                             ui.row().w_fill().items_center().gap(14).children(|ui| {
@@ -1678,7 +1689,7 @@ impl BiliApp {
                         // 关于
                         ui.column().w_fill().gap(8).p(18).rounded(16).bg(c(SURFACE)).children(|ui| {
                             ui.text("关于 BiliStage").text_size(16.5).font_bold();
-                            about_row(ui, "版本", "v1.5.0 · BiliStage 哔哩星幕");
+                            about_row(ui, "版本", "v1.6.0 · BiliStage 哔哩星幕");
                             about_row(
                                 ui,
                                 "技术栈",
@@ -1694,6 +1705,11 @@ impl BiliApp {
                                 "实时混流",
                                 "DASH 高清档位由 ffmpeg 边下边混为 fMP4，经 MSE 秒开播放并支持拖动，同时自动缓存 faststart MP4 供再次打开秒开。",
                             );
+                            about_row(
+                                ui,
+                                "舞台炫光",
+                                "设置页可关闭 Bloom 辉光后处理与银幕 / 小电视背后光晕；放映厅底部控制条另有「炫光」快捷开关，即时生效并持久化。",
+                            );
                             about_row(ui, "数据目录", &data_dir);
                             about_row(
                                 ui,
@@ -1707,6 +1723,9 @@ impl BiliApp {
 
         if quality != self.pref_quality {
             patch.stage_quality = Some(quality);
+        }
+        if stage_glow != self.pref_stage_glow {
+            patch.stage_glow = Some(stage_glow);
         }
         if auto_rotate != self.pref_auto_rotate {
             patch.auto_rotate = Some(auto_rotate);
@@ -1763,6 +1782,7 @@ impl BiliApp {
         }
         if patch.sessdata.is_some()
             || patch.stage_quality.is_some()
+            || patch.stage_glow.is_some()
             || patch.auto_rotate.is_some()
             || patch.danmaku.is_some()
             || patch.video_quality.is_some()

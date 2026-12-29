@@ -836,8 +836,12 @@ export class StandaloneShell {
         <section class="set-card">
           <div class="set-card-head"><h3>3D 舞台</h3><span class="pill ok"><span class="live-dot"></span> 独立网页版在线</span></div>
           <div class="set-row">
-            <div><b>渲染画质</b><span>控制 Three.js 像素比、辉光后处理与粒子密度；修改后即时生效并写入 state.json。</span></div>
+            <div><b>渲染画质</b><span>控制 Three.js 像素比、粒子密度与画面细节；修改后即时生效并写入 state.json。</span></div>
             <div class="seg">${qualities.map((q) => `<button class="seg-btn ${settings.stage_quality === q ? "active" : ""}" data-act="quality" data-value="${q}">${qualityLabel(q)}</button>`).join("")}</div>
+          </div>
+          <div class="set-row">
+            <div><b>舞台炫光</b><span>关闭后停用 Bloom 辉光后处理与银幕 / 小电视背后的光晕，保留粒子、光束与画质档位；画面更干净、更省 GPU。放映厅底部控制条也有「炫光」快捷开关。</span></div>
+            <button class="switch ${settings.stage_glow !== false ? "on" : ""}" data-act="toggle" data-key="stage_glow" data-value="${settings.stage_glow !== false ? "false" : "true"}" aria-label="舞台炫光"><span class="knob"></span></button>
           </div>
           <div class="set-row">
             <div><b>自动环绕星轨</b><span>无操作时每 5 秒把下一张卡片转到画廊中央。</span></div>
@@ -939,7 +943,7 @@ export class StandaloneShell {
 
         <section class="set-card">
           <div class="set-card-head"><h3>关于 BiliStage</h3></div>
-          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.5.0")} · BiliStage 哔哩星幕</b></div>
+          <div class="about-row"><span>版本</span><b>v${escapeHtml(version || "1.6.0")} · BiliStage 哔哩星幕</b></div>
           <div class="about-row"><span>技术栈</span><b>Rust 2024 · CPUI 0.4.3（原生壳）· Vite 8 · Three.js r188 · WebView2</b></div>
           <div class="about-row"><span>独立网页版</span><b>由同一个 Rust 本地服务托管，浏览器里同样可以体验完整的 3D 星轨画廊与曲面放映厅。</b></div>
           <div class="about-row"><span>数据目录</span><b class="mono">${escapeHtml(dataDir || "—")}</b></div>
@@ -1060,6 +1064,7 @@ export class StandaloneShell {
         const key = el.dataset.key;
         const value = el.dataset.value === "true";
         if (key === "auto_rotate") this.cb.onSettingsPatch({ auto_rotate: value });
+        else if (key === "stage_glow") this.cb.onSettingsPatch({ stage_glow: value });
         else if (key === "danmaku") this.cb.onSettingsPatch({ danmaku: value });
         break;
       }

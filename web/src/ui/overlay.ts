@@ -276,6 +276,7 @@ export interface CinemaOverlayCallbacks {
   onToggleMute: () => void;
   onToggleCurve: () => void;
   onToggleDanmaku: () => void;
+  onToggleGlow: () => void;
   onSelectQuality: (value: string) => void;
   onDanmakuSettings: (patch: Partial<DanmakuSettings>) => void;
   /** 下载面板：开始下载（quality 为 auto / 720 / qn125 等） */
@@ -336,6 +337,7 @@ export class CinemaOverlay {
   private volumeEl!: HTMLInputElement;
   private curveBtn!: HTMLButtonElement;
   private danmakuBtn!: HTMLButtonElement;
+  private glowBtn!: HTMLButtonElement;
 
   private scrubbing = false;
   private duration = 0;
@@ -407,6 +409,7 @@ export class CinemaOverlay {
           <input type="range" id="cin-volume" class="range thin" min="0" max="100" step="1" value="85" aria-label="音量" />
         </div>
         <div class="dock-pills">
+          <button class="pill-toggle on" id="cin-glow" data-act="glow" title="开关舞台炫光（Bloom 辉光 / 银幕光晕）">${icon("sun", 14)} <span>炫光 开</span></button>
           <button class="pill-toggle on" id="cin-curve" data-act="curve" title="切换曲面 / 平面银幕（C）">${icon("film", 14)} <span>曲面屏</span></button>
           <button class="pill-toggle on" id="cin-danmaku" data-act="danmaku" title="开关弹幕层（D）">${icon("sparkles", 14)} <span>弹幕 开</span></button>
           <button class="pill-toggle icon-only" id="cin-dm-settings" data-act="danmaku-settings" title="弹幕设置（不透明度 / 字号 / 速度 / 密度 / 区域）" aria-label="弹幕设置" aria-expanded="false">${icon("settings", 14)}</button>
@@ -461,6 +464,7 @@ export class CinemaOverlay {
     this.volumeEl = this.q<HTMLInputElement>("#cin-volume");
     this.curveBtn = this.q<HTMLButtonElement>("#cin-curve");
     this.danmakuBtn = this.q<HTMLButtonElement>("#cin-danmaku");
+    this.glowBtn = this.q<HTMLButtonElement>("#cin-glow");
 
     this.root.addEventListener("click", (ev) => {
       const target = ev.target as HTMLElement;
@@ -564,6 +568,9 @@ export class CinemaOverlay {
           break;
         case "danmaku":
           this.cb.onToggleDanmaku();
+          break;
+        case "glow":
+          this.cb.onToggleGlow();
           break;
         case "favorite":
           this.cb.onToggleFavorite();
@@ -986,6 +993,14 @@ export class CinemaOverlay {
     this.danmakuBtn.classList.toggle("on", on);
     this.danmakuBtn.innerHTML = `${icon("sparkles", 14)} <span>弹幕 ${on ? "开" : "关"}</span>`;
     if (this.dmPanelOpen) this.renderDmBody();
+  }
+
+  /** 舞台炫光开关：同步底部控制条按钮的高亮图标与文案。 */
+  setGlow(on: boolean) {
+    this.glowBtn.classList.toggle("on", on);
+    this.glowBtn.innerHTML = `${icon("sun", 14)} <span>炫光 ${on ? "开" : "关"}</span>`;
+    this.glowBtn.title = on ? "舞台炫光已开启（点击关闭 Bloom 辉光与银幕光晕）" : "舞台炫光已关闭（点击重新开启）";
+    this.glowBtn.setAttribute("aria-pressed", on ? "true" : "false");
   }
 
   setImmersive(on: boolean) {

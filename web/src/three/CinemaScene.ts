@@ -297,6 +297,8 @@ export class CinemaScene implements StageScene {
   private composer!: EffectComposer;
   private bloomPass!: UnrealBloomPass;
   private gradePass!: ShaderPass;
+  /** 银幕背后的大辉光平面（随「舞台炫光」开关隐藏）。 */
+  private haloMesh!: THREE.Mesh;
 
   private screenMat!: THREE.ShaderMaterial;
   private floorMat!: THREE.ShaderMaterial;
@@ -428,6 +430,7 @@ export class CinemaScene implements StageScene {
     const halo = new THREE.Mesh(new THREE.PlaneGeometry(15.5, 9.6), this.haloMat);
     halo.position.set(0, SCREEN_Y + 0.1, -0.9);
     halo.renderOrder = -2;
+    this.haloMesh = halo;
     this.scene.add(halo);
 
     // 地面
@@ -1212,8 +1215,9 @@ export class CinemaScene implements StageScene {
     if (this.dustMat) this.dustMat.uniforms.uPixelRatio.value = pixelRatio;
   }
 
-  setQuality(quality: StageQuality, bloomEnabled: boolean, particleScale: number) {
-    this.bloomPass.enabled = bloomEnabled;
+  setQuality(quality: StageQuality, bloomEnabled: boolean, particleScale: number, glowEnabled = true) {
+    this.bloomPass.enabled = bloomEnabled && glowEnabled;
+    this.haloMesh.visible = glowEnabled;
     this.bloomPass.strength = quality === "high" ? 0.48 : 0.38;
     this.bloomPass.radius = quality === "high" ? 0.68 : 0.58;
     this.bloomPass.threshold = quality === "high" ? 0.68 : 0.76;

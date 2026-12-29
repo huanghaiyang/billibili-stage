@@ -838,9 +838,10 @@ export class ExploreScene implements StageScene {
     this.dustMat.uniforms.uPixelRatio.value = pixelRatio;
   }
 
-  setQuality(quality: StageQuality, bloomEnabled: boolean, particleScale: number) {
+  setQuality(quality: StageQuality, bloomEnabled: boolean, particleScale: number, glowEnabled = true) {
     this.quality = quality;
-    this.bloomPass.enabled = bloomEnabled;
+    this.bloomPass.enabled = bloomEnabled && glowEnabled;
+    this.haloMesh.visible = glowEnabled;
     this.bloomPass.strength = quality === "high" ? 0.52 : 0.44;
     this.bloomPass.radius = quality === "high" ? 0.68 : 0.6;
     this.bloomPass.threshold = quality === "high" ? 0.72 : 0.78;
