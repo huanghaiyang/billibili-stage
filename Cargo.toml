@@ -1,6 +1,6 @@
 [package]
 name = "bili-stage"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2024"
 rust-version = "1.89"
 description = "BiliStage 哔哩星幕 —— Rust + CPUI 原生界面 + Vite + Three.js 3D 舞台的 Bilibili 桌面客户端"

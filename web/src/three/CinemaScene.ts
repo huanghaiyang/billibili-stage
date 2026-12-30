@@ -269,15 +269,28 @@ const DUST_VERT = /* glsl */ `
 
 const DUST_FRAG = /* glsl */ `
   precision highp float;
+  uniform vec4 uScreenRect;
+  uniform vec2 uResolution;
   varying vec3 vColor;
   varying float vAlpha;
   void main() {
+    // 播放区保护：按像素裁掉落入银幕投影包围盒内的微尘，任何微尘光斑都不会盖到视频画面上
+    vec2 ndc = gl_FragCoord.xy / max(uResolution, vec2(1.0)) * 2.0 - 1.0;
+    if (ndc.x > uScreenRect.x && ndc.x < uScreenRect.z && ndc.y > uScreenRect.y && ndc.y < uScreenRect.w) discard;
     vec2 c = gl_PointCoord - 0.5;
     float a = smoothstep(0.5, 0.04, length(c));
     a = pow(a, 1.8) * vAlpha;
     gl_FragColor = vec4(vColor, a);
   }
 `;
+
+/** 微尘初始排布参数：固定在银幕投影范围之外的左 / 右 / 上 / 下四条安全边带，深度决定大小与视差。 */
+interface DustSeed {
+  band: 0 | 1 | 2 | 3;
+  along: number;
+  outward: number;
+  z: number;
+}
 
 function makeStripTexture(draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
@@ -309,6 +322,8 @@ export class CinemaScene implements StageScene {
   private dustMat!: THREE.ShaderMaterial;
   private dustGeo!: THREE.BufferGeometry;
   private dustMax = 300;
+  private dustSeeds: DustSeed[] = [];
+  private dustAspect = 0;
   private envGroup = new THREE.Group();
 
   private curveCurrent = 1;
@@ -422,7 +437,8 @@ export class CinemaScene implements StageScene {
     const screenGeo = new THREE.PlaneGeometry(SCREEN_W, SCREEN_H, 64, 32);
     const screen = new THREE.Mesh(screenGeo, this.screenMat);
     screen.position.set(0, SCREEN_Y, 0);
-    screen.renderOrder = 2;
+    // 银幕最后绘制：确保浮尘、投影光束等加法混合特效不会叠在播放区（视频画面）之上
+    screen.renderOrder = 20;
     this.scene.add(screen);
 
     // 银幕背后的大辉光
@@ -566,17 +582,23 @@ export class CinemaScene implements StageScene {
       this.scene.add(line);
     }
 
-    // 漂浮微尘
+    // 漂浮微尘：只分布在银幕四周的安全边带（左右 / 上方 / 下方），不进入播放区
     const count = this.dustMax;
     const pos = new Float32Array(count * 3);
     const size = new Float32Array(count);
     const phase = new Float32Array(count);
     const color = new Float32Array(count * 3);
     const palette = [new THREE.Color(0xffffff), new THREE.Color(0xffb8d6), new THREE.Color(0x9fe8ff), new THREE.Color(0xd9c7ff)];
+    this.dustSeeds = [];
     for (let i = 0; i < count; i++) {
-      pos[i * 3] = (Math.random() - 0.5) * 17.0;
-      pos[i * 3 + 1] = -3.0 + Math.random() * 8.2;
-      pos[i * 3 + 2] = 0.4 + Math.random() * 7.2;
+      const r = Math.random();
+      const band: DustSeed["band"] = r < 0.26 ? 0 : r < 0.52 ? 1 : r < 0.7 ? 2 : 3;
+      this.dustSeeds.push({
+        band,
+        along: Math.random(),
+        outward: Math.random(),
+        z: -4.5 + Math.random() * 10.5,
+      });
       size[i] = 0.45 + Math.random() * 1.15;
       phase[i] = Math.random();
       const c = palette[Math.floor(Math.random() * palette.length)];
@@ -591,7 +613,12 @@ export class CinemaScene implements StageScene {
     geo.setAttribute("aColor", new THREE.BufferAttribute(color, 3));
     this.dustGeo = geo;
     this.dustMat = new THREE.ShaderMaterial({
-      uniforms: { uTime: { value: 0 }, uPixelRatio: { value: 1 } },
+      uniforms: {
+        uTime: { value: 0 },
+        uPixelRatio: { value: 1 },
+        uScreenRect: { value: new THREE.Vector4(-0.88, -0.88, 0.88, 0.88) },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+      },
       vertexShader: DUST_VERT,
       fragmentShader: DUST_FRAG,
       transparent: true,
@@ -603,6 +630,95 @@ export class CinemaScene implements StageScene {
     dust.frustumCulled = false;
     dust.renderOrder = 8;
     this.scene.add(dust);
+    this.layoutDust(this.camera.aspect);
+  }
+
+  /** 按当前画幅把微尘排布在银幕 NDC 投影包围盒之外（左右 / 上方 / 下方安全边带），并保持各自深度。 */
+  private layoutDust(aspect: number) {
+    if (!this.dustGeo || !this.dustSeeds.length) return;
+    const cam = new THREE.PerspectiveCamera(46, Math.max(0.4, aspect), 0.1, 160);
+    cam.position.copy(CAM_BASE);
+    cam.lookAt(CAM_TARGET);
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+    // 全弯曲面银幕的投影包围盒（平面模式范围更小，因此对两种模式都安全）
+    let sx0 = Infinity;
+    let sx1 = -Infinity;
+    let sy0 = Infinity;
+    let sy1 = -Infinity;
+    const p = new THREE.Vector3();
+    for (let i = 0; i <= 12; i++) {
+      const nx = -1 + i / 6;
+      const bend = nx * nx;
+      const x = nx * (SCREEN_W / 2);
+      const z = bend * CURVE_DEPTH;
+      for (const sideY of [-1, 1] as const) {
+        const y = SCREEN_Y + sideY * (SCREEN_H / 2) + bend * 0.12;
+        p.set(x, y, z).project(cam);
+        sx0 = Math.min(sx0, p.x);
+        sx1 = Math.max(sx1, p.x);
+        sy0 = Math.min(sy0, p.y);
+        sy1 = Math.max(sy1, p.y);
+      }
+    }
+    const gap = 0.045;
+    const edgeX = 1.08;
+    const edgeY = 1.1;
+    const attr = this.dustGeo.getAttribute("position") as THREE.BufferAttribute;
+    const arr = attr.array as Float32Array;
+    const dir = new THREE.Vector3();
+    const origin = cam.position;
+    for (let i = 0; i < this.dustSeeds.length; i++) {
+      const s = this.dustSeeds[i];
+      let ndcX = 0;
+      let ndcY = 0;
+      if (s.band === 0 || s.band === 1) {
+        const extent = s.band === 0 ? -sx0 : sx1;
+        const sign = s.band === 0 ? -1 : 1;
+        ndcX = sign * (extent + gap + s.outward * Math.max(0.03, edgeX - extent - gap));
+        ndcY = -1.04 + s.along * 2.08;
+      } else if (s.band === 2) {
+        ndcY = sy1 + gap + s.outward * Math.max(0.03, edgeY - sy1 - gap);
+        ndcX = -0.94 + s.along * 1.88;
+      } else {
+        ndcY = sy0 - gap - s.outward * Math.max(0.03, sy0 + edgeY - gap);
+        ndcX = -0.94 + s.along * 1.88;
+      }
+      dir.set(ndcX, ndcY, 0.5).unproject(cam).sub(origin).normalize();
+      const t = (s.z - origin.z) / dir.z;
+      arr[i * 3] = origin.x + dir.x * t;
+      arr[i * 3 + 1] = origin.y + dir.y * t;
+      arr[i * 3 + 2] = s.z;
+    }
+    attr.needsUpdate = true;
+    this.dustAspect = aspect;
+  }
+
+  /** 计算银幕在当前相机与曲率下的 NDC 投影包围盒（含少量安全边距），用于裁掉落入播放区的微尘像素。 */
+  private updateScreenMask() {
+    if (!this.dustMat) return;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const v = new THREE.Vector3();
+    const curve = this.curveCurrent;
+    for (let i = 0; i <= 8; i++) {
+      const nx = -1 + i / 4;
+      const x = nx * (SCREEN_W / 2);
+      const bend = nx * nx * curve;
+      const z = bend * CURVE_DEPTH;
+      for (const sy of [-1, 1] as const) {
+        const y = SCREEN_Y + sy * (SCREEN_H / 2) + bend * 0.12;
+        v.set(x, y, z).project(this.camera);
+        minX = Math.min(minX, v.x);
+        maxX = Math.max(maxX, v.x);
+        minY = Math.min(minY, v.y);
+        maxY = Math.max(maxY, v.y);
+      }
+    }
+    const pad = 0.02;
+    (this.dustMat.uniforms.uScreenRect.value as THREE.Vector4).set(minX - pad, minY - pad, maxX + pad, maxY + pad);
   }
 
   private setupComposer(width: number, height: number) {
@@ -1212,7 +1328,11 @@ export class CinemaScene implements StageScene {
     this.composer.setPixelRatio(pixelRatio);
     this.composer.setSize(width, height);
     this.bloomPass.resolution.set(width * pixelRatio * 0.5, height * pixelRatio * 0.5);
-    if (this.dustMat) this.dustMat.uniforms.uPixelRatio.value = pixelRatio;
+    if (this.dustMat) {
+      this.dustMat.uniforms.uPixelRatio.value = pixelRatio;
+      (this.dustMat.uniforms.uResolution.value as THREE.Vector2).set(width * pixelRatio, height * pixelRatio);
+    }
+    if (Math.abs(this.camera.aspect - this.dustAspect) > 0.005) this.layoutDust(this.camera.aspect);
   }
 
   setQuality(quality: StageQuality, bloomEnabled: boolean, particleScale: number, glowEnabled = true) {
@@ -1221,7 +1341,7 @@ export class CinemaScene implements StageScene {
     this.bloomPass.strength = quality === "high" ? 0.48 : 0.38;
     this.bloomPass.radius = quality === "high" ? 0.68 : 0.58;
     this.bloomPass.threshold = quality === "high" ? 0.68 : 0.76;
-    if (this.dustGeo) this.dustGeo.setDrawRange(0, Math.max(60, Math.floor(this.dustMax * particleScale)));
+    if (this.dustGeo) this.dustGeo.setDrawRange(0, Math.min(this.dustMax, Math.max(60, Math.floor(this.dustMax * particleScale))));
     this.gradePass.uniforms.uGrain.value = quality === "high" ? 0.016 : quality === "low" ? 0.01 : 0.02;
     this.gradePass.uniforms.uAberration.value = quality === "low" ? 0.0007 : 0.0016;
     this.gradePass.uniforms.uVignette.value = quality === "low" ? 0.5 : 0.72;
@@ -1255,6 +1375,8 @@ export class CinemaScene implements StageScene {
     // 曲面/平面平滑切换
     this.curveCurrent = damp(this.curveCurrent, this.curveTarget, 5.0, dt);
     this.screenMat.uniforms.uCurve.value = this.curveCurrent;
+    this.camera.updateMatrixWorld();
+    this.updateScreenMask();
 
     const playingSmooth = this.screenMat.uniforms.uPlaying.value as number;
     const targetPlay = this.playing ? 1 : 0.25;

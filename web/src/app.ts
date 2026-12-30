@@ -104,7 +104,7 @@ export class StageApp {
   private settings: PublicSettings = { ...DEFAULT_SETTINGS };
   private account: AccountInfo = { ...DEFAULT_ACCOUNT };
   private dataDir = "";
-  private version = "1.6.1";
+  private version = "1.6.2";
 
   // 合流播放
   private lastPlayInfo: PlayInfo | null = null;
